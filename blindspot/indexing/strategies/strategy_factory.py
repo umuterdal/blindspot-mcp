@@ -16,12 +16,34 @@ from .dart_strategy import DartParsingStrategy
 from .objective_c_strategy import ObjectiveCParsingStrategy
 from .zig_strategy import ZigParsingStrategy
 from .php_strategy import PHPParsingStrategy
+from .ruby_strategy import RubyParsingStrategy
+from .rust_strategy import RustParsingStrategy
+from .cpp_strategy import CParsingStrategy
 from .blade_strategy import BladeParsingStrategy
 from .fallback_strategy import FallbackParsingStrategy
+from .sfc_strategy import SfcParsingStrategy
 
 
 class StrategyFactory:
     """Factory for creating appropriate parsing strategies."""
+
+    _FILENAME_LANGUAGES = {
+        "Makefile": "config", "GNUmakefile": "config",
+        "Dockerfile": "config", "Containerfile": "config",
+        "Justfile": "config", "Procfile": "config",
+        "Jenkinsfile": "config", "Vagrantfile": "config",
+        "Caddyfile": "config",
+        "Bazel": "config", "BUILD": "config", "WORKSPACE": "config",
+        ".gitignore": "config", ".dockerignore": "config",
+        ".env": "config", ".editorconfig": "config",
+        "Gemfile": "ruby", "Rakefile": "ruby", "Brewfile": "ruby",
+    }
+
+    # Extensionless files that are Ruby DSL scripts rather than config text;
+    # parse them with the specialized Ruby strategy so symbols are extracted.
+    _FILENAME_STRATEGY_EXTENSIONS = {
+        "Gemfile": ".rb", "Rakefile": ".rb", "Brewfile": ".rb",
+    }
 
     def __init__(self):
         # Initialize all strategies with thread safety
@@ -41,9 +63,8 @@ class StrategyFactory:
             '.xml': 'xml',
             '.yml': 'yaml', '.yaml': 'yaml',
 
-            # Frontend frameworks
-            '.vue': 'vue',
-            '.svelte': 'svelte',
+            # Frontend frameworks (.vue / .svelte SFC script blocks are
+            # parsed as TypeScript or JavaScript by SfcParsingStrategy).
             '.astro': 'astro',
 
             # Template engines
@@ -110,6 +131,8 @@ class StrategyFactory:
                 python_strategy = PythonParsingStrategy()
                 for ext in python_strategy.get_supported_extensions():
                     self._strategies[ext] = python_strategy
+                # Type stubs share the Python AST grammar.
+                self._strategies.setdefault('.pyi', python_strategy)
 
                 # JavaScript
                 js_strategy = JavaScriptParsingStrategy()
@@ -160,9 +183,28 @@ class StrategyFactory:
                 for ext in php_strategy.get_supported_extensions():
                     self._strategies[ext] = php_strategy
 
+                # Ruby
+                ruby_strategy = RubyParsingStrategy()
+                for ext in ruby_strategy.get_supported_extensions():
+                    self._strategies[ext] = ruby_strategy
+
+                # Rust
+                rust_strategy = RustParsingStrategy()
+                for ext in rust_strategy.get_supported_extensions():
+                    self._strategies[ext] = rust_strategy
+
+                # C / C++
+                cpp_strategy = CParsingStrategy()
+                for ext in cpp_strategy.get_supported_extensions():
+                    self._strategies[ext] = cpp_strategy
+
                 # Blade templates (.blade.php)
                 blade_strategy = BladeParsingStrategy()
                 self._strategies['.blade.php'] = blade_strategy
+
+                # Vue / Svelte single-file components (script blocks)
+                for language_name, ext in (("vue", ".vue"), ("svelte", ".svelte")):
+                    self._strategies[ext] = SfcParsingStrategy(language_name)
 
                 self._initialized = True
                 
@@ -197,7 +239,19 @@ class StrategyFactory:
             if file_extension in self._strategies:
                 return self._strategies[file_extension]
 
-            # Use fallback strategy with appropriate language name
+            # Use fallback strategy with appropriate language name.
+            # Extensionless config files (Makefile, Dockerfile, ...) and
+            # dotfiles (os.path.splitext returns no extension for ".env")
+            # are identified by basename instead of extension.
+            basename = file_path.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1] if file_path else ""
+            if not file_extension and basename:
+                special_ext = self._FILENAME_STRATEGY_EXTENSIONS.get(basename)
+                if special_ext and special_ext in self._strategies:
+                    return self._strategies[special_ext]
+                if basename in self._FILENAME_LANGUAGES:
+                    return FallbackParsingStrategy(self._FILENAME_LANGUAGES[basename])
+                if basename in (".env", ".gitignore", ".dockerignore", ".editorconfig"):
+                    return FallbackParsingStrategy("config")
             language_name = self._file_type_mappings.get(file_extension, 'unknown')
             return FallbackParsingStrategy(language_name)
 

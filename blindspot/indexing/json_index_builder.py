@@ -25,6 +25,11 @@ MAX_FILE_LINES = 10000  # use lightweight mode for files larger than this
 MAX_FILE_SIZE = 1 * 1024 * 1024  # 1MB - use lightweight mode
 LIGHTWEIGHT_MAX_LINES = 1000  # max lines to scan in lightweight mode
 
+# Extensions whose parser builds a full AST (Python). Truncating source at an
+# arbitrary line breaks indentation/blocks and can yield an invalid tree, so
+# these are read and parsed in full regardless of the lightweight thresholds.
+_FULL_PARSE_EXTENSIONS = {".py", ".pyw", ".pyi"}
+
 
 @dataclass
 class IndexMetadata:
@@ -92,12 +97,13 @@ class JSONIndexBuilder:
         try:
             ext = Path(file_path).suffix.lower()
             rel_path = os.path.relpath(file_path, self.project_path).replace('\\', '/')
+            skip_lightweight = ext in _FULL_PARSE_EXTENSIONS
 
             # Check file size for lightweight mode
             use_lightweight = False
             try:
                 file_size = os.path.getsize(file_path)
-                if file_size > MAX_FILE_SIZE:
+                if file_size > MAX_FILE_SIZE and not skip_lightweight:
                     logger.info("Large file (%d bytes), using lightweight mode: %s", file_size, file_path)
                     use_lightweight = True
             except OSError as e:
@@ -124,18 +130,20 @@ class JSONIndexBuilder:
 
             # Check line count for lightweight mode
             line_count = content.count('\n')
-            if not use_lightweight and line_count > MAX_FILE_LINES:
+            if not use_lightweight and not skip_lightweight and line_count > MAX_FILE_LINES:
                 logger.info("File with many lines (%d), using lightweight mode: %s", line_count, file_path)
                 use_lightweight = True
                 # Truncate content to first N lines
                 lines = content.split('\n')[:LIGHTWEIGHT_MAX_LINES]
                 content = '\n'.join(lines)
 
-            # Get appropriate strategy
-            strategy = self.strategy_factory.get_strategy(ext, file_path=rel_path)
+            # Get appropriate strategy. ``.pyi`` stubs are parsed with the
+            # Python AST strategy (same syntax as ``.py``).
+            strategy_ext = ".py" if ext == ".pyi" else ext
+            strategy = self.strategy_factory.get_strategy(strategy_ext, file_path=rel_path)
 
             # Track strategy usage
-            is_specialized = ext in specialized_extensions
+            is_specialized = strategy_ext in specialized_extensions
 
             # Parse file using strategy
             symbols, file_info = strategy.parse_file(rel_path, content)

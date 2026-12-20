@@ -13,9 +13,10 @@ INDEX_FILE_DB = "index.db"  # SQLite deep index file
 # This is the authoritative list used by both old and new indexing systems
 SUPPORTED_EXTENSIONS = [
     # Core programming languages
-    '.py', '.pyw',                    # Python
+    '.py', '.pyw', '.pyi',             # Python
     '.js', '.jsx', '.ts', '.tsx',     # JavaScript/TypeScript
     '.mjs', '.cjs',                   # Modern JavaScript
+    '.mts', '.cts',                   # TypeScript ES modules (.d.mts/.d.cts included)
     '.java',                          # Java
     '.c', '.cpp', '.h', '.hpp',       # C/C++
     '.cxx', '.cc', '.hxx', '.hh',     # C++ variants
@@ -84,7 +85,21 @@ SUPPORTED_EXTENSIONS = [
     '.cql', '.cypher', '.sparql',     # NoSQL query languages
     '.gql',                           # GraphQL
     '.liquibase', '.flyway',          # Migration tools
+
+    # Config and manifest files that LLM agents frequently need to locate
+    '.toml',                          # pyproject.toml, Cargo.toml
+    '.ini', '.cfg', '.conf',          # Python/Unix config files
+    '.txt',                           # requirements.txt, CMakeLists.txt, notes
 ]
+
+# Extensionless files that are meaningful project files despite having no
+# suffix (Path.suffix == ""). FileFilter matches these by exact basename.
+SUPPORTED_FILENAMES = frozenset({
+    "Makefile", "GNUmakefile", "Dockerfile", "Containerfile",
+    "Gemfile", "Rakefile", "Justfile", "Procfile", "Jenkinsfile",
+    "Vagrantfile", "Brewfile", "Caddyfile", "Bazel", "BUILD", "WORKSPACE",
+    ".gitignore", ".dockerignore", ".env", ".editorconfig",
+})
 
 # Centralized filtering configuration
 FILTER_CONFIG = {
@@ -125,5 +140,6 @@ FILTER_CONFIG = {
         'package-lock.json', 'yarn.lock', 'Pipfile.lock'
     },
     
-    "supported_extensions": SUPPORTED_EXTENSIONS
+    "supported_extensions": SUPPORTED_EXTENSIONS,
+    "supported_filenames": SUPPORTED_FILENAMES,
 }

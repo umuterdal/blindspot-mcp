@@ -50,14 +50,29 @@ class FileDiscoveryService(BaseService):
         """
         # Business validation
         self._validate_discovery_request(pattern)
+        if max_results is not None:
+            if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results <= 0:
+                raise ValueError(
+                    f"max_results must be a positive integer or None (got {max_results!r})"
+                )
+
+        # Newly created files should surface without a manual refresh_index.
+        refresh = getattr(self._index_manager, "refresh_if_stale", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
 
         # Get files from JSON index
         files = self._index_manager.find_files(pattern)
-        
+        # Deterministic order regardless of walk order in the shallow index.
+        files = sorted(files)
+
         # Apply max_results limit if specified
-        if max_results and len(files) > max_results:
+        if max_results is not None and len(files) > max_results:
             files = files[:max_results]
-        
+
         return files
 
     def _validate_discovery_request(self, pattern: str) -> None:
@@ -74,5 +89,9 @@ class FileDiscoveryService(BaseService):
         self._require_project_setup()
 
         # Validate pattern
+        if not isinstance(pattern, str):
+            raise ValueError(
+                f"Search pattern must be a string (got {type(pattern).__name__})"
+            )
         if not pattern or not pattern.strip():
             raise ValueError("Search pattern cannot be empty")

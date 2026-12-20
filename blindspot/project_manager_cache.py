@@ -53,6 +53,13 @@ class ProjectManagerCache:
             if path not in self._shallow_managers:
                 logger.info(f"[Cache] Creating ShallowIndexManager for: {path}")
                 manager = ShallowIndexManager()
+                # Initialize header-selected projects so the manager is not
+                # left with project_path=None on first request.
+                try:
+                    if manager.set_project_path(path) and not manager.load_index():
+                        manager.build_index()
+                except Exception as exc:  # pragma: no cover - best effort
+                    logger.debug("Shallow manager init failed for %s: %s", path, exc)
                 self._shallow_managers[path] = manager
             return self._shallow_managers[path]
 
@@ -75,6 +82,11 @@ class ProjectManagerCache:
             if path not in self._sqlite_managers:
                 logger.info(f"[Cache] Creating SQLiteIndexManager for: {path}")
                 manager = SQLiteIndexManager()
+                try:
+                    manager.set_project_path(path)
+                    manager.load_index()
+                except Exception as exc:  # pragma: no cover - best effort
+                    logger.debug("SQLite manager init failed for %s: %s", path, exc)
                 self._sqlite_managers[path] = manager
             return self._sqlite_managers[path]
 

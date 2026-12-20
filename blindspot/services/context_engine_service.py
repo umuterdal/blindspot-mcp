@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base_service import BaseService
 from .code_intelligence_service import CodeIntelligenceService
 from .generic_intelligence_service import GenericIntelligenceService
 from ..adapters.project_structure import get_project_structure
+from ..utils.validation import ValidationHelper
 
 
 # Constructor / lifecycle hooks that exist on nearly every class and
@@ -63,8 +64,35 @@ _QUERY_PATH_ROLE_PRIORITY = {
 _LANGUAGE_HINT_TOKENS = frozenset({
     "php", "python", "javascript", "typescript", "java", "kotlin",
     "dart", "flutter", "go", "golang", "zig", "csharp", "node",
-    "nodejs", "reactnative",
+    "nodejs", "reactnative", "ruby", "rust", "swift", "shell", "bash",
+    "lua", "scala", "haskell", "cpp",
 })
+
+# Query language word -> file suffix it should boost. Tokens absent here
+# (node, nodejs, reactnative, flutter) match by path name as before.
+_LANGUAGE_TOKEN_SUFFIXES = {
+    "php": "php",
+    "python": "py",
+    "javascript": "js",
+    "typescript": "ts",
+    "java": "java",
+    "kotlin": "kt",
+    "dart": "dart",
+    "flutter": "dart",
+    "go": "go",
+    "golang": "go",
+    "zig": "zig",
+    "csharp": "cs",
+    "ruby": "rb",
+    "rust": "rs",
+    "swift": "swift",
+    "shell": "sh",
+    "bash": "sh",
+    "lua": "lua",
+    "scala": "scala",
+    "haskell": "hs",
+    "cpp": "cpp",
+}
 
 _FRAMEWORK_QUERY_HINT_TOKENS = frozenset({
     "route", "routes", "router", "web", "api", "controller", "controllers",
@@ -99,6 +127,9 @@ def _classify_path_role(file_path: Optional[str]) -> str:
     if (
         stripped.startswith("tests/")
         or stripped.startswith("test/")
+        or stripped.endswith("_test.go")
+        or stripped.startswith("testdata/")
+        or "/testdata/" in f"/{stripped}"
         or stripped.startswith("__tests__/")
         or "/tests/" in f"/{stripped}"
         or "/test/" in f"/{stripped}"
@@ -150,14 +181,112 @@ class ContextEngineService(BaseService):
         from the top-ranked match. The resolution details are echoed back
         under ``query_resolution`` so callers can verify the inference.
         """
+        if target is not None and not isinstance(target, str):
+            return {
+                "status": "error",
+                "message": f"target must be a string file path (got {type(target).__name__}).",
+            }
+        if symbol is not None and not isinstance(symbol, str):
+            return {
+                "status": "error",
+                "message": f"symbol must be a string (got {type(symbol).__name__}).",
+            }
+        if owner is not None and not isinstance(owner, str):
+            return {
+                "status": "error",
+                "message": f"owner must be a string (got {type(owner).__name__}).",
+            }
+        if query is not None and not isinstance(query, str):
+            return {
+                "status": "error",
+                "message": f"query must be a string (got {type(query).__name__}).",
+            }
+        # Trim accidental whitespace and stray leading/trailing dots on
+        # symbol/owner (agents often copy "User.save." or " save " from prose).
+        if isinstance(symbol, str):
+            symbol = symbol.strip().strip(".")
+            symbol = symbol or None
+        if isinstance(owner, str):
+            owner = owner.strip().strip(".")
+            owner = owner or None
+        if symbol or owner:
+            # Normalize cross-language qualified forms once so symbol_context,
+            # callers, ripple and impact all agree: "Class::method" (C++/Rust/
+            # PHP), "Namespace\\Class::method" and "Namespace\\Class" owner
+            # collapse to the indexed "Class.method" / "Class" form.
+            from .code_intelligence_service import (
+                _normalize_owner_input,
+                _normalize_symbol_input,
+            )
+
+            if isinstance(symbol, str):
+                normalized_symbol = _normalize_symbol_input(symbol)
+                symbol = normalized_symbol or None
+            if isinstance(owner, str):
+                owner = _normalize_owner_input(owner)
+        if isinstance(target, str):
+            # Agents frequently paste paths with surrounding whitespace.
+            target = target.strip()
         resolved_from_query: Optional[Dict[str, Any]] = None
         if query and not target:
             resolved_from_query = self._resolve_query_to_target(query)
             if resolved_from_query:
                 target = resolved_from_query.get("target") or target
-                symbol = resolved_from_query.get("symbol") or symbol
-                owner = resolved_from_query.get("owner") or owner
+                # Explicit arguments win over query inference: passing
+                # query="User save" together with symbol="Order.save" must
+                # keep Order.save. An inferred owner belongs to the inferred
+                # symbol, so drop it when the caller supplies their own
+                # symbol (a qualified symbol carries its own owner).
+                explicit_symbol = bool(symbol)
+                explicit_owner = bool(owner)
+                if not symbol:
+                    symbol = resolved_from_query.get("symbol") or symbol
+                if not owner and not explicit_symbol:
+                    owner = resolved_from_query.get("owner") or owner
+                if symbol and resolved_from_query.get("symbol") != symbol:
+                    resolved_from_query["overridden_symbol"] = resolved_from_query.get("symbol")
+                    resolved_from_query["symbol"] = symbol
+                    self._mark_query_override(resolved_from_query, "symbol", symbol)
+                if explicit_symbol and not explicit_owner and resolved_from_query.get("owner"):
+                    resolved_from_query["overridden_owner"] = resolved_from_query.get("owner")
+                    resolved_from_query["owner"] = None
+                    self._mark_query_override(resolved_from_query, "owner", None)
+                elif owner and resolved_from_query.get("owner") != owner:
+                    resolved_from_query["overridden_owner"] = resolved_from_query.get("owner")
+                    resolved_from_query["owner"] = owner
+                    self._mark_query_override(resolved_from_query, "owner", owner)
+        elif query and target and not symbol:
+            # Both target and query given but no symbol: use the query to
+            # infer a symbol only when its top match lives in the same file,
+            # so the query is not silently discarded.
+            inferred = self._resolve_query_to_target(query)
+            if inferred:
+                inferred_target = str(inferred.get("target") or "").replace("\\", "/")
+                given_target = str(target).replace("\\", "/")
+                while given_target.startswith("./"):
+                    given_target = given_target[2:]
+                if inferred_target == given_target and inferred.get("symbol"):
+                    resolved_from_query = dict(inferred)
+                    resolved_from_query["target"] = target
+                    resolved_from_query["scope"] = "within_target"
+                    symbol = inferred.get("symbol") or symbol
+                    if not owner:
+                        owner = inferred.get("owner") or owner
+                    elif inferred.get("owner") and inferred.get("owner") != owner:
+                        resolved_from_query["overridden_owner"] = inferred.get("owner")
+                        resolved_from_query["owner"] = owner
+                        self._mark_query_override(resolved_from_query, "owner", owner)
 
+        if intent is not None and not isinstance(intent, str):
+            return {
+                "status": "error",
+                "message": f"intent must be a string (got {type(intent).__name__}).",
+            }
+        if change_type is not None and not isinstance(change_type, str):
+            return {
+                "status": "error",
+                "message": f"change_type must be a string (got {type(change_type).__name__}).",
+            }
         normalized_intent = (intent or "before_edit").strip().lower()
         if normalized_intent not in self.VALID_INTENTS:
             return {
@@ -173,6 +302,16 @@ class ContextEngineService(BaseService):
                     f"Valid change types: {sorted(self.VALID_CHANGE_TYPES)}"
                 ),
             }
+        if isinstance(max_related, bool) or not isinstance(max_related, int) or max_related < 1:
+            return {
+                "status": "error",
+                "message": (
+                    f"max_related must be a positive integer (got {max_related!r}); "
+                    "use 1-50 to bound callers/related files."
+                ),
+            }
+        if max_related > 50:
+            max_related = 50
 
         structure = self._get_structure()
         if not structure:
@@ -191,6 +330,7 @@ class ContextEngineService(BaseService):
             "target": {
                 "file_path": target,
                 "symbol": symbol,
+                "owner": owner,
                 "canonical_symbol": None,
                 "category": structure.categorize_file(target) if target else None,
             },
@@ -221,43 +361,157 @@ class ContextEngineService(BaseService):
             snapshot = self._generic.get_project_snapshot()
             response["project_snapshot"] = self._compact_project_snapshot(snapshot)
             response["overview"] = self._build_project_overview(snapshot, structure)
-            response["suggested_next_steps"] = [
-                "Use get_context(target='path/to/file', intent='before_edit') before modifying important code.",
-                "Use search_code() only when the returned related_files are not enough.",
-            ]
+            freshness = self._get_index_freshness()
+            if freshness.get("status") == "stale":
+                response["index_freshness"] = freshness
+                response["missing_context"].append("stale_index")
+            metrics = (response["project_snapshot"] or {}).get("metrics", {})
+            if not metrics.get("total_files"):
+                response["missing_context"].append("no_indexed_files")
+            elif not self._deep_index_available():
+                # The snapshot's class/hotspot/import data comes from the deep
+                # index; without it the project view is only file counts.
+                response["missing_context"].append("deep_index")
+            if "deep_index" in response["missing_context"]:
+                response["suggested_next_steps"] = [
+                    "Call build_deep_index() to unlock class, hotspot, and import-graph data in the snapshot.",
+                    "Use get_context(target='path/to/file', intent='before_edit') before modifying important code.",
+                ]
+            else:
+                response["suggested_next_steps"] = [
+                    "Use get_context(target='path/to/file', intent='before_edit') before modifying important code.",
+                    "Use search_code() only when the returned related_files are not enough.",
+                ]
+            response["confidence_details"] = self._build_confidence_details(response)
+            response["confidence"] = response["confidence_details"]["level"]
+            if "no_indexed_files" in response["missing_context"]:
+                response["suggested_next_steps"].insert(
+                    0, "Set a project path with indexed source files (set_project_path / refresh_index)."
+                )
+            if "stale_index" in response["missing_context"]:
+                response["suggested_next_steps"].insert(
+                    0, "Call refresh_index or build_deep_index to refresh the outdated index."
+                )
             return response
 
         if not target:
             if query:
-                return {
-                    "status": "needs_target",
-                    "message": (
+                candidates = self._list_query_candidates(query)
+                if candidates:
+                    top_names = [
+                        item.get("short_name") or item.get("symbol_id")
+                        for item in candidates[:3]
+                    ]
+                    message = (
+                        "Query matched several candidates without a clear winner "
+                        f"({', '.join(str(n) for n in top_names)}). "
+                        "Pass target=<file> (and symbol=/owner=) explicitly, "
+                        "or make the query more specific."
+                    )
+                else:
+                    message = (
                         "No indexed symbol matched the query strongly enough to "
                         "resolve a target. Run build_deep_index() or refine the query."
-                    ),
+                    )
+                return {
+                    "status": "needs_target",
+                    "message": message,
                     "query": query,
-                    "query_candidates": self._list_query_candidates(query),
+                    "query_candidates": candidates,
                 }
             return {
                 "status": "error",
                 "message": "target is required for intents: file, symbol, before_edit, impact",
             }
 
+        # Validate target before touching the filesystem: a traversal path
+        # (`../../etc/passwd`) currently raises a bare ValueError from the
+        # code-intelligence layer instead of returning a structured error.
+        path_error = ValidationHelper.validate_file_path(target, structure.project_path)
+        if path_error:
+            return {"status": "error", "message": path_error, "target": {"file_path": target}}
+
         full_path = os.path.join(structure.project_path, target)
+        if os.path.isabs(target):
+            # Agents frequently pass absolute paths inside the repo. The
+            # index stores relative POSIX paths, so normalize before any
+            # lookup (the validation above already enforced containment).
+            try:
+                rel = os.path.relpath(os.path.realpath(target), os.path.realpath(structure.project_path))
+                if rel and not rel.startswith(".."):
+                    target = rel.replace(os.sep, "/")
+                    full_path = os.path.join(structure.project_path, target)
+                    response["target"]["file_path"] = target
+            except ValueError:
+                pass
+        else:
+            # Normalize backslash separators, duplicate slashes and leading
+            # "./" so "app\\models.py" / "app//models.py" hit indexed paths.
+            normalized_target = target.replace("\\", "/")
+            while "//" in normalized_target:
+                normalized_target = normalized_target.replace("//", "/")
+            while normalized_target.startswith("./"):
+                normalized_target = normalized_target[2:]
+            # Collapse in-project dot segments ("app/../app/models.py") so the
+            # indexed lookup sees the canonical path. The traversal check above
+            # already rejected any path that escapes the project root.
+            collapsed_target = os.path.normpath(normalized_target) if normalized_target else normalized_target
+            if collapsed_target and collapsed_target != ".":
+                normalized_target = collapsed_target.replace(os.sep, "/")
+            if normalized_target and normalized_target != target:
+                target = normalized_target
+                full_path = os.path.join(structure.project_path, target)
+                response["target"]["file_path"] = target
+        if os.path.isdir(full_path):
+            return {
+                "status": "error",
+                "message": (
+                    f"'{target}' is a directory; get_context expects a file path. "
+                    "Use find_files(pattern) to locate a file, then pass it as target."
+                ),
+                "target": {"file_path": target},
+            }
         if not os.path.isfile(full_path):
             return {"status": "error", "message": f"File not found: {target}"}
 
-        base_context = self._generic.get_context_for_edit(target, symbol if symbol else None)
+        base_context = self._generic.get_context_for_edit(
+            target, symbol if symbol else None, owner=owner,
+        )
         if base_context.get("status") != "success":
             return base_context
 
         file_summary = self._code.analyze_file(target)
         if file_summary.get("status") == "needs_deep_index":
-            response["missing_context"].append("deep_index")
+            live_summary = self._code._live_file_summary(target)
+            if live_summary.get("status") == "error":
+                # Binary/undecodable files cannot be parsed; report the real
+                # reason instead of an empty success envelope.
+                return {
+                    "status": "error",
+                    "message": live_summary.get("message", "File could not be read"),
+                    "target": {"file_path": target},
+                }
+            if live_summary.get("status") == "live_parse":
+                if self._deep_index_available():
+                    # The deep index exists but does not know this file (e.g. it
+                    # was created after the last build). File-level context is
+                    # still useful: derive it from a live parse of the file.
+                    file_summary = live_summary
+            elif live_summary.get("parse_failed") or self._deep_index_available():
+                # The file's live parse failed (syntax error or unsupported
+                # construct). Tell the agent instead of silently returning an
+                # empty file.
+                response["missing_context"].append("parse_error")
+            else:
+                response["missing_context"].append("deep_index")
 
         response["file_context"] = self._build_file_context(target, structure, base_context, file_summary)
 
-        if normalized_intent in {"symbol", "before_edit", "impact"} and symbol:
+        if normalized_intent == "symbol" and not symbol:
+            # Explicit symbol intent without a symbol would otherwise return a
+            # bland file-only response with no hint why callers are empty.
+            response["missing_context"].append("symbol")
+        if symbol:
             response["symbol_context"] = self._build_symbol_context(
                 target=target,
                 symbol=symbol,
@@ -267,46 +521,72 @@ class ContextEngineService(BaseService):
             )
             if not response["symbol_context"].get("found", False):
                 response["missing_context"].append(f"symbol:{symbol}")
+            elif response["symbol_context"].get("ambiguous"):
+                # Tell the agent (and confidence scoring) that the symbol
+                # name resolved to several classes and owner= is needed.
+                response["missing_context"].append(f"ambiguous_symbol:{symbol}")
 
-            symbol_change = self._generic.get_symbol_change_context(
-                target,
-                symbol,
-                change_type=normalized_change_type,
-                max_related=max_related,
-                owner=owner,
-            )
-            if symbol_change.get("status") == "success":
-                response["target"]["canonical_symbol"] = symbol_change.get(
-                    "canonical_symbol",
-                    response["symbol_context"].get("canonical_name"),
+            if not response["symbol_context"].get("index_stale"):
+                # When a live parse confirmed the symbol was deleted, the
+                # index's caller edges belong to the removed symbol; do not
+                # surface them as active impact data.
+                symbol_change = self._generic.get_symbol_change_context(
+                    target,
+                    symbol,
+                    change_type=normalized_change_type,
+                    max_related=max_related,
+                    owner=owner,
                 )
-                response["direct_callers"] = symbol_change.get("direct_callers", [])
-                response["indirect_dependents"] = symbol_change.get("indirect_dependents", [])
-                response["blast_radius"] = symbol_change.get("blast_radius", {})
-                response["risk_reasons"] = symbol_change.get("risk_reasons", [])
-                response["safe_edit_hints"] = symbol_change.get("safe_edit_hints", [])
+                if symbol_change.get("status") == "success":
+                    if response["symbol_context"].get("found"):
+                        response["target"]["canonical_symbol"] = symbol_change.get(
+                            "canonical_symbol",
+                            response["symbol_context"].get("canonical_name"),
+                        )
+                    response["direct_callers"] = symbol_change.get("direct_callers", [])
+                    response["indirect_dependents"] = symbol_change.get("indirect_dependents", [])
+                    response["blast_radius"] = symbol_change.get("blast_radius", {})
+                    response["risk_reasons"] = symbol_change.get("risk_reasons", [])
+                    response["safe_edit_hints"] = symbol_change.get("safe_edit_hints", [])
+            elif response["symbol_context"].get("found_via_live_parse"):
+                # Symbol exists on disk but was never indexed (e.g. added
+                # since the last build); the index has no caller data for it.
+                response["risk_reasons"] = [
+                    f"Symbol '{symbol}' was found by live parse but is missing from the deep index; "
+                    "call build_deep_index() to compute callers and impact."
+                ]
 
+        symbol_context = response.get("symbol_context") or {}
+        symbol_removed = bool(symbol_context.get("index_stale")) and not symbol_context.get("found")
+        symbol_live_only = bool(symbol_context.get("found_via_live_parse"))
+        effective_owner = owner
+        if not effective_owner and symbol and not symbol_removed:
+            canonical = symbol_context.get("canonical_name") or ""
+            if "." in canonical:
+                effective_owner = canonical.rsplit(".", 1)[0]
         response["relationship_context"] = self._build_relationship_context(
             base_context=base_context,
-            symbol=symbol,
+            symbol=None if (symbol_removed or symbol_live_only) else symbol,
             max_related=max_related,
             direct_callers=response["direct_callers"],
             indirect_dependents=response["indirect_dependents"],
             definition_file=target,
+            owner=effective_owner,
         )
-        response["impact_context"] = self._build_impact_context(
-            base_context=base_context,
-            intent=normalized_intent,
-            symbol=symbol,
-        )
-        response["related_files"] = self._collect_related_files(
-            relationship_context=response["relationship_context"],
-            impact_context=response["impact_context"],
-            direct_callers=response["direct_callers"],
-            indirect_dependents=response["indirect_dependents"],
-            max_related=max_related,
-            target=target,
-        )
+        if symbol_removed:
+            # Impact data was computed from the stale index for a symbol that
+            # a live parse no longer finds; do not surface it as current.
+            response["impact_context"] = {}
+        elif symbol_live_only:
+            # Symbol exists on disk but the index has no impact data for it.
+            response["impact_context"] = {}
+        else:
+            response["impact_context"] = self._build_impact_context(
+                base_context=base_context,
+                intent=normalized_intent,
+                symbol=symbol,
+                owner=effective_owner,
+            )
         response["related_file_reasons"] = self._build_related_file_reasons(
             target=target,
             symbol_context=response["symbol_context"],
@@ -316,27 +596,94 @@ class ContextEngineService(BaseService):
             indirect_dependents=response["indirect_dependents"],
             max_related=max_related,
         )
+        response["related_files"] = self._collect_related_files(
+            relationship_context=response["relationship_context"],
+            impact_context=response["impact_context"],
+            direct_callers=response["direct_callers"],
+            indirect_dependents=response["indirect_dependents"],
+            max_related=max_related,
+            target=target,
+            related_file_reasons=response["related_file_reasons"],
+        )
         response["relationship_buckets"] = self._build_relationship_buckets(
             response["related_file_reasons"]
         )
         self._append_cochange_risk(response, target)
+        # Freshness must be known before confidence is scored so stale_index
+        # is reflected in missing_context and the score itself.
+        freshness = self._get_index_freshness(focus_files=[target] if target else None)
+        if freshness.get("status") == "stale":
+            response["index_freshness"] = freshness
+            response["missing_context"].append("stale_index")
         response["confidence_details"] = self._build_confidence_details(response)
+        if freshness.get("status") == "stale":
+            response["confidence_details"].setdefault("inferred_assumptions", []).append(
+                f"{freshness.get('changed_files')} indexed files changed after the deep index was built; "
+                "callers and blast radius may be outdated."
+            )
         response["confidence"] = response["confidence_details"]["level"]
         response["edit_plan"] = self._build_edit_plan(response)
         response["overview"] = self._build_target_overview(response)
+        symbol_found = bool((response.get("symbol_context") or {}).get("found"))
         response["suggested_next_steps"] = self._build_next_steps(
             intent=normalized_intent,
-            has_symbol=bool(symbol),
+            has_symbol=symbol_found,
             missing_context=response["missing_context"],
             change_type=normalized_change_type,
+            symbol_context=response.get("symbol_context") or {},
         )
         return response
+
+    def _deep_index_available(self) -> bool:
+        """Return True when a loaded deep index can serve symbol queries."""
+        manager = self.index_manager
+        if manager is None:
+            return False
+        try:
+            stats_fn = getattr(manager, "get_index_stats", None)
+            if callable(stats_fn):
+                stats = stats_fn() or {}
+                if stats.get("status") == "loaded":
+                    return True
+                if stats.get("status") == "not_loaded":
+                    return False
+            is_loaded = getattr(manager, "_is_loaded", None)
+            return bool(is_loaded) if is_loaded is not None else False
+        except Exception:
+            return False
+
+    def _get_index_freshness(self, focus_files: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Return freshness metadata for the deep index, or an empty dict."""
+        manager = self.index_manager
+        freshness_fn = getattr(manager, "get_index_freshness", None)
+        if not callable(freshness_fn):
+            return {}
+        try:
+            try:
+                freshness = freshness_fn(focus_files=focus_files)
+            except TypeError:
+                freshness = freshness_fn()
+        except Exception:
+            return {}
+        return freshness if isinstance(freshness, dict) else {}
 
     def _get_structure(self):
         base = self.base_path
         if not base or not os.path.isdir(base):
             return None
-        return get_project_structure(base)
+        # Cache per (path, mtime) so one get_context does not re-run
+        # get_project_structure (config read + workspace globs) 7+ times.
+        try:
+            mtime = os.path.getmtime(os.path.join(base, ".blindspot.yaml"))
+        except OSError:
+            mtime = None
+        key = (base, mtime)
+        cached = getattr(self, "_structure_cache_entry", None)
+        if cached and cached[0] == key:
+            return cached[1]
+        structure = get_project_structure(base)
+        self._structure_cache_entry = (key, structure)
+        return structure
 
     def _compact_project_snapshot(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
         if snapshot.get("status") != "success":
@@ -371,6 +718,17 @@ class ContextEngineService(BaseService):
         file_summary: Dict[str, Any],
     ) -> Dict[str, Any]:
         summary = base_context.get("file_summary", {})
+        if not summary and isinstance(file_summary, dict) and file_summary.get("status") == "live_parse":
+            # A file added after the last deep index build: the base context
+            # has no indexed summary, so derive the lists from the live parse
+            # instead of returning an empty file_context.
+            summary = {
+                "classes": [item.get("name") for item in file_summary.get("classes", []) if item.get("name")],
+                "functions": [item.get("name") for item in file_summary.get("functions", []) if item.get("name")],
+                "methods": [item.get("name") for item in file_summary.get("methods", []) if item.get("name")],
+                "imports": file_summary.get("imports", [])[:20],
+                "line_count": file_summary.get("line_count"),
+            }
         line_count = summary.get("line_count")
         if not line_count and isinstance(file_summary, dict):
             line_count = file_summary.get("line_count")
@@ -378,12 +736,25 @@ class ContextEngineService(BaseService):
         return {
             "file_path": target,
             "category": base_context.get("category") or structure.categorize_file(target) or "other",
+            "language": summary.get("language") or (file_summary.get("language") if isinstance(file_summary, dict) else None),
             "line_count": line_count,
             "classes": summary.get("classes", [])[:20],
             "functions": summary.get("functions", [])[:20],
             "methods": summary.get("methods", [])[:20],
             "imports": summary.get("imports", [])[:20],
         }
+
+    def _find_symbol_elsewhere(
+        self,
+        target: str,
+        symbol: str,
+        owner: Optional[str] = None,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Locate the requested symbol in other indexed files."""
+        from .code_intelligence_service import find_symbol_elsewhere
+
+        return find_symbol_elsewhere(self.index_manager, target, symbol, owner, limit)
 
     def _build_symbol_context(
         self,
@@ -407,6 +778,23 @@ class ContextEngineService(BaseService):
 
         if not found:
             result["message"] = body.get("message", f"Symbol '{symbol}' not found")
+            if body.get("index_stale"):
+                # The symbol was deleted from the file but the deep index has
+                # not been rebuilt yet; tell callers the index is stale.
+                result["index_stale"] = True
+            if body.get("parse_error"):
+                # The file itself could not be parsed; distinguish this from
+                # a genuine "symbol not found" in a valid file.
+                result["parse_error"] = True
+            if body.get("symbol_lookup_unavailable"):
+                # Document/config file: no code symbols exist, so a line-range
+                # read or text search is the right next move.
+                result["symbol_lookup_unavailable"] = True
+                if body.get("language"):
+                    result["language"] = body["language"]
+            elsewhere = self._find_symbol_elsewhere(target, symbol, owner)
+            if elsewhere:
+                result["found_elsewhere"] = elsewhere
             return result
 
         result.update(
@@ -420,12 +808,56 @@ class ContextEngineService(BaseService):
                 "lookup_candidates": self._build_lookup_candidates(symbol, body.get("canonical_name")),
             }
         )
+        if body.get("line_corrected_from_live_parse"):
+            # The deep index line was stale; the live parse moved the symbol.
+            # Surface it so the agent knows the index needs a refresh.
+            result["line_corrected_from_live_parse"] = True
+            if body.get("indexed_line") is not None:
+                result["indexed_line"] = body["indexed_line"]
+        if body.get("found_via_live_parse"):
+            # The symbol did not exist in the deep index (e.g. added after
+            # the last build) but a live parse found it.
+            result["found_via_live_parse"] = True
+            result["index_stale"] = True
 
         cross_file_callers = body.get("cross_file_callers", [])[:max_related]
         if cross_file_callers:
             result["callers"] = cross_file_callers
+        called_by = body.get("called_by") or []
+        if isinstance(called_by, list) and called_by:
+            # Same-file callers (e.g. Pricing.total -> Pricing.rate). They are
+            # excluded from cross-file direct_callers, so surface them here or
+            # an editor updating the signature would miss them.
+            result["called_by"] = called_by[:max_related]
+            normalized_target = str(target or "").replace("\\", "/")
+            while normalized_target.startswith("./"):
+                normalized_target = normalized_target[2:]
+            prefix = f"{normalized_target}::"
+            same_file_callers = sorted({
+                str(entry)[len(prefix):]
+                for entry in called_by
+                if isinstance(entry, str) and entry.replace("\\", "/").startswith(prefix)
+            })
+            if same_file_callers:
+                result["same_file_callers"] = same_file_callers[:max_related]
+                result["same_file_callers_total"] = len(same_file_callers)
+        if body.get("ambiguous"):
+            # Surface ambiguity in get_context too, so agents pass owner=
+            # instead of silently reading the first class's callers.
+            result["ambiguous"] = True
+            result["ambiguous_matches"] = body.get("ambiguous_matches", [])
+            if body.get("ambiguity_hint"):
+                result["ambiguity_hint"] = body["ambiguity_hint"]
         if include_source and body.get("code"):
             result["source_excerpt"] = body.get("code")
+            if body.get("truncated"):
+                # The excerpt is clipped; say so instead of letting the agent
+                # treat it as the whole symbol body.
+                result["source_excerpt_truncated"] = True
+                if body.get("returned_lines") is not None:
+                    result["source_excerpt_lines"] = body.get("returned_lines")
+                if body.get("truncation_note"):
+                    result["truncation_note"] = body["truncation_note"]
         return result
 
     def _build_relationship_context(
@@ -436,6 +868,7 @@ class ContextEngineService(BaseService):
         direct_callers: Optional[List[Dict[str, Any]]] = None,
         indirect_dependents: Optional[List[Dict[str, Any]]] = None,
         definition_file: Optional[str] = None,
+        owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build relationship_context without duplicating top-level fields.
 
@@ -456,7 +889,12 @@ class ContextEngineService(BaseService):
                 item.get("file") for item in (direct_callers or [])
                 if item.get("file")
             }
-            refs = self._generic.find_references(symbol, definition_file=definition_file)
+            refs = self._generic.find_references(
+                symbol,
+                definition_file=definition_file,
+                context_filter=owner,
+                owner=owner,
+            )
             extra_files = [
                 {
                     "file": ref.get("file"),
@@ -474,11 +912,45 @@ class ContextEngineService(BaseService):
 
         return relationships
 
+    @staticmethod
+    def _impact_entry_matches_symbol(
+        entry_symbol: Optional[str],
+        symbol: Optional[str],
+        owner: Optional[str],
+    ) -> bool:
+        """Return True when a file-impact entry belongs to the queried symbol.
+
+        ``top_symbols`` comes from file-level impact analysis and lists every
+        symbol defined in the file. When the request targets one symbol (or a
+        class), entries for sibling classes/functions must not leak into
+        ``impact_context``/``related_files``.
+        """
+        if not entry_symbol or not symbol:
+            return True
+        parts = [part for part in str(entry_symbol).split(".") if part]
+        if not parts:
+            return True
+        target_parts = [part for part in str(symbol).split(".") if part]
+        if not target_parts:
+            return True
+        if owner:
+            owner_parts = [part for part in str(owner).split(".") if part]
+            full = owner_parts + target_parts
+            return parts[-len(full):] == full
+        # No owner: match a trailing run that equals the symbol name (method
+        # or function), or a class segment at the head of the entry (e.g.
+        # ``User.__init__`` for ``User``) without matching a different class
+        # with a shared prefix (``UserService``).
+        if len(target_parts) > 1:
+            return parts == target_parts or parts[-len(target_parts):] == target_parts
+        return target_parts[0] in parts
+
     def _build_impact_context(
         self,
         base_context: Dict[str, Any],
         intent: str,
         symbol: Optional[str],
+        owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build impact_context without duplicating top-level fields.
 
@@ -488,10 +960,19 @@ class ContextEngineService(BaseService):
         impact: Dict[str, Any] = {}
         impact_summary = base_context.get("impact_summary")
         if impact_summary:
+            if symbol and isinstance(impact_summary, dict):
+                scoped = dict(impact_summary)
+                scoped["top_symbols"] = [
+                    item for item in impact_summary.get("top_symbols", []) or []
+                    if self._impact_entry_matches_symbol(
+                        item.get("symbol"), symbol, owner,
+                    )
+                ]
+                impact_summary = scoped
             impact["file_impact"] = impact_summary
 
         ripple = base_context.get("ripple_effect")
-        if symbol and ripple and intent in {"before_edit", "impact", "symbol"}:
+        if symbol and ripple and intent in {"file", "before_edit", "impact", "symbol"}:
             impact["symbol_impact"] = ripple
 
         return impact
@@ -701,7 +1182,7 @@ class ContextEngineService(BaseService):
             1 for r in reasons.values()
             if r.get("role") in {"direct_caller", "indirect_dependent", "ripple", "file_impact"}
         )
-        if structural_count < 3:
+        if structural_count < 3 and symbol_context.get("found"):
             for hit in self._semantic_peers(target, symbol_context, limit=max_related):
                 file_path = hit.get("file")
                 if not file_path or file_path in reasons:
@@ -833,7 +1314,16 @@ class ContextEngineService(BaseService):
         except Exception:
             return []
         lowered = content.lower()
-        return [token for token in hints if token in lowered]
+        # Word-boundary match (not raw substring): the hint `home` must not
+        # match `homepage`/`HomeController`, and `route` must not match
+        # `router`-unrelated prose.
+        matched: List[str] = []
+        for token in hints:
+            if not token:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", lowered):
+                matched.append(token)
+        return matched
 
     def _framework_role_for_file(self, file_path: str, category: str) -> Optional[str]:
         normalized = file_path.replace("\\", "/").lower()
@@ -907,6 +1397,10 @@ class ContextEngineService(BaseService):
                 buckets[certainty].append(file_path)
         return buckets
 
+    # Minimum reranked BM25 score for a semantic fallback hit. Below this the
+    # match is usually a shared generic token rather than a real relationship.
+    _SEMANTIC_MIN_ADJUSTED_SCORE = 2.0
+
     def _semantic_peers(
         self,
         target: str,
@@ -954,6 +1448,12 @@ class ContextEngineService(BaseService):
                 continue
             hit_role = hit.get("path_role") or _classify_path_role(file_path)
             if target_role == "source" and hit_role != "source":
+                continue
+            if _is_generic_hook(hit.get("short_name")):
+                continue
+            # Weak BM25 hits share generic tokens (e.g. a service suffix) and
+            # are noise once the structural lane already has answers.
+            if float(hit.get("adjusted_score") or hit.get("score") or 0.0) < self._SEMANTIC_MIN_ADJUSTED_SCORE:
                 continue
             out.append(hit)
             if len(out) >= limit:
@@ -1100,6 +1600,8 @@ class ContextEngineService(BaseService):
                     "symbol_id": r.get("symbol_id"),
                     "file": r.get("file"),
                     "short_name": r.get("short_name"),
+                    "symbol": (r.get("short_name") or "").rpartition(".")[2] if "." in (r.get("short_name") or "") else (r.get("short_name") or None),
+                    "owner": (r.get("short_name") or "").rpartition(".")[0] if "." in (r.get("short_name") or "") else None,
                     "score": r.get("score"),
                     "adjusted_score": r.get("adjusted_score"),
                     "path_role": r.get("path_role"),
@@ -1119,17 +1621,63 @@ class ContextEngineService(BaseService):
         except Exception:
             return []
         ranked = self._rerank_query_hits(query, ranked)
-        return [
-            {
-                "symbol_id": r.get("symbol_id"),
-                "file": r.get("file"),
-                "short_name": r.get("short_name"),
-                "score": r.get("score"),
-                "adjusted_score": r.get("adjusted_score"),
-                "path_role": r.get("path_role"),
-            }
-            for r in ranked
-        ]
+        candidates = []
+        for r in ranked:
+            short = str(r.get("short_name") or "")
+            if "." in short:
+                owner_part, _, symbol_part = short.rpartition(".")
+            else:
+                owner_part, symbol_part = None, short or None
+            candidates.append(
+                {
+                    "symbol_id": r.get("symbol_id"),
+                    "file": r.get("file"),
+                    "short_name": r.get("short_name"),
+                    "symbol": symbol_part or None,
+                    "owner": owner_part or None,
+                    "score": r.get("score"),
+                    "adjusted_score": r.get("adjusted_score"),
+                    "path_role": r.get("path_role"),
+                }
+            )
+        return candidates
+
+    def _mark_query_override(
+        self,
+        resolved_from_query: Dict[str, Any],
+        field: str,
+        value: Optional[str],
+    ) -> None:
+        """Keep selection metadata truthful after an explicit argument wins.
+
+        The inference fields (match_symbol_id, selection_reason,
+        selection_confidence) describe a candidate that the caller replaced,
+        so they must not keep pointing at the inferred symbol.
+        """
+        inferred_symbol_id = resolved_from_query.get("match_symbol_id")
+        if field == "symbol":
+            if inferred_symbol_id:
+                resolved_from_query["inferred_match_symbol_id"] = inferred_symbol_id
+            resolved_from_query["match_symbol_id"] = None
+            resolved_from_query["inferred_selection_reason"] = resolved_from_query.get("selection_reason")
+            resolved_from_query["selection_reason"] = (
+                f"Explicit symbol '{value}' overrode the inferred candidate."
+                if value
+                else "Explicit symbol argument overrode the inferred candidate."
+            )
+            resolved_from_query["selection_confidence"] = "explicit"
+        elif field == "owner":
+            if inferred_symbol_id:
+                resolved_from_query["inferred_match_symbol_id"] = inferred_symbol_id
+            resolved_from_query["match_symbol_id"] = None
+            resolved_from_query["inferred_selection_reason"] = resolved_from_query.get("selection_reason")
+            owner_note = (
+                "Explicit symbol argument dropped the inferred owner"
+                if value is None
+                else "Explicit owner overrode the inferred owner"
+            )
+            resolved_from_query["selection_reason"] = owner_note
+            resolved_from_query["selection_confidence"] = "explicit"
 
     def _describe_query_selection(
         self,
@@ -1217,6 +1765,14 @@ class ContextEngineService(BaseService):
                     token in compact_short or token in compact_path
                     for token in query_language_tokens
                 )
+                if not language_match:
+                    # Match by the file's actual suffix so "ruby rate" lifts
+                    # pricing.rb even when the token is not in the path.
+                    file_ext = os.path.splitext(file_path)[1].lower().lstrip(".")
+                    language_match = any(
+                        _LANGUAGE_TOKEN_SUFFIXES.get(token) == file_ext
+                        for token in query_language_tokens
+                    )
                 adjusted *= 1.35 if language_match else 0.88
 
             if query_framework_tokens:
@@ -1270,6 +1826,7 @@ class ContextEngineService(BaseService):
         direct_callers: Optional[List[Dict[str, Any]]] = None,
         indirect_dependents: Optional[List[Dict[str, Any]]] = None,
         target: Optional[str] = None,
+        related_file_reasons: Optional[List[Dict[str, Any]]] = None,
     ) -> List[str]:
         related: List[str] = []
         if target:
@@ -1303,6 +1860,15 @@ class ContextEngineService(BaseService):
                 if file_path and file_path not in related:
                     related.append(file_path)
 
+        # Every file surfaced in related_file_reasons (framework wiring,
+        # co-change, semantic peers) must also appear in the primary
+        # related_files list so related_files, relationship_buckets and
+        # edit_plan.touch_files stay consistent.
+        for item in related_file_reasons or []:
+            file_path = item.get("file")
+            if file_path and file_path not in related:
+                related.append(file_path)
+
         if target and len(related) < max_related:
             for peer in self._cochange_peers(target, limit=max_related):
                 file_path = peer.get("peer")
@@ -1321,13 +1887,18 @@ class ContextEngineService(BaseService):
         related_files = response.get("related_files", []) or []
         query_resolution = response.get("query_resolution") or {}
         relationship_buckets = response.get("relationship_buckets") or {}
+        blast_radius = response.get("blast_radius") or {}
+        has_blast_radius = bool(blast_radius) and (
+            int(blast_radius.get("total_files") or 0) > 0
+            or int(blast_radius.get("direct_usages") or 0) > 0
+        )
         evidence = {
             "has_symbol_match": bool(symbol_context.get("found")),
             "direct_callers": len(direct_callers),
             "indirect_dependents": len(indirect_dependents),
             "related_files": len(related_files),
             "risk_reasons": len(response.get("risk_reasons", []) or []),
-            "has_blast_radius": bool(response.get("blast_radius")),
+            "has_blast_radius": has_blast_radius,
             "query_resolved": bool(query_resolution),
             "query_path_role": query_resolution.get("path_role"),
             "certain_relationships": len(relationship_buckets.get("certain", []) or []),
@@ -1350,6 +1921,12 @@ class ContextEngineService(BaseService):
             score += 0.05
         if "deep_index" in missing_context:
             score -= 0.2
+        if "stale_index" in missing_context:
+            score -= 0.15
+        if "no_indexed_files" in missing_context:
+            score -= 0.2
+        if any(str(tag).startswith("ambiguous_symbol:") for tag in missing_context):
+            score -= 0.12
         if response.get("target", {}).get("symbol") and not evidence["has_symbol_match"]:
             score -= 0.25
         if evidence["query_resolved"]:
@@ -1377,6 +1954,12 @@ class ContextEngineService(BaseService):
             )
         if "deep_index" in missing_context:
             inferred.append("Symbol-level evidence is limited because the deep index is missing.")
+        if "parse_error" in missing_context:
+            inferred.append("The file could not be parsed for symbols (syntax error or unsupported construct); symbol-level context is unavailable.")
+        if "no_indexed_files" in missing_context:
+            inferred.append("The project snapshot reports no indexed source files; verify the project path and index.")
+        if any(str(tag).startswith("ambiguous_symbol:") for tag in missing_context):
+            inferred.append("The symbol name matches multiple classes; pass owner='<ClassName>' for precise callers.")
         if response.get("target", {}).get("symbol") and not evidence["has_symbol_match"]:
             inferred.append("The requested symbol was not resolved exactly; some impact data may be approximate.")
         if evidence["query_resolved"] and evidence["query_path_role"] != "source":
@@ -1405,13 +1988,36 @@ class ContextEngineService(BaseService):
         ]
         touch_files = [item["file"] for item in related_file_reasons[:6]]
 
-        steps = [f"Edit {target.get('file_path')} first."]
-        if symbol_context.get("found"):
-            steps.append(
-                f"Keep changes scoped to '{symbol_context.get('canonical_name') or symbol_context.get('symbol')}' unless the contract must change."
-            )
+        symbol_label = symbol_context.get("canonical_name") or symbol_context.get("symbol")
+        if change_type == "delete":
+            steps = [
+                f"Remove '{symbol_label}' from {target.get('file_path')}."
+                if symbol_context.get("found") and symbol_label
+                else f"Remove the target code from {target.get('file_path')}."
+            ]
+            if response.get("direct_callers"):
+                steps.append("Remove or replace all direct callers in the same patch; no caller may reference the deleted symbol.")
+        elif change_type == "rename":
+            steps = [
+                f"Rename '{symbol_label}' in {target.get('file_path')}."
+                if symbol_context.get("found") and symbol_label
+                else f"Apply the rename starting in {target.get('file_path')}."
+            ]
+        else:
+            steps = [f"Edit {target.get('file_path')} first."]
+            if symbol_context.get("found"):
+                steps.append(
+                    f"Keep changes scoped to '{symbol_label}' unless the contract must change."
+                )
         if change_type in {"rename", "signature_change", "contract_change"}:
             steps.append("Update all direct callers in the same patch to avoid a half-migrated contract.")
+        same_file_callers = symbol_context.get("same_file_callers") or []
+        if same_file_callers and change_type in {"rename", "signature_change", "delete", "contract_change"}:
+            names = ", ".join(str(name) for name in same_file_callers[:4])
+            steps.append(
+                f"Update same-file callers ({names}) in the same file; "
+                "they are not part of direct_callers."
+            )
         if response.get("indirect_dependents"):
             steps.append("Re-check indirect dependents after updating direct callers.")
         if verification_targets:
@@ -1429,7 +2035,7 @@ class ContextEngineService(BaseService):
             "change_type": change_type,
             "coordination_level": coordination,
             "primary_file": target.get("file_path"),
-            "primary_symbol": target.get("canonical_symbol") or target.get("symbol"),
+            "primary_symbol": symbol_label if symbol_context.get("found") else None,
             "touch_files": touch_files,
             "verification_targets": verification_targets[:6],
             "steps": steps[:5],
@@ -1445,14 +2051,33 @@ class ContextEngineService(BaseService):
         ]
 
         symbol_context = response.get("symbol_context", {})
+        unresolved_requested = bool(
+            response.get("target", {}).get("symbol")
+            and not symbol_context.get("found")
+        )
         if symbol_context.get("found"):
             parts.append(
                 f"Symbol '{symbol_context.get('symbol')}' is a {symbol_context.get('type', 'symbol')} "
                 f"at lines {symbol_context.get('line')}:{symbol_context.get('end_line')}."
             )
+        elif response.get("target", {}).get("symbol"):
+            requested_symbol = response["target"]["symbol"]
+            owner_hint = response["target"].get("owner")
+            if owner_hint:
+                parts.append(
+                    f"Symbol '{requested_symbol}' was not found under owner '{owner_hint}'."
+                )
+            else:
+                parts.append(
+                    f"Symbol '{requested_symbol}' was not found in the requested scope."
+                )
 
         blast_radius = response.get("blast_radius", {})
-        if blast_radius:
+        if blast_radius and unresolved_requested:
+            parts.append(
+                "Blast radius is unverified because the requested symbol was not resolved."
+            )
+        elif blast_radius:
             parts.append(
                 f"Blast radius is {blast_radius.get('risk_level', 'unknown')} for a {response.get('change_type', 'modify')} "
                 f"across "
@@ -1461,7 +2086,7 @@ class ContextEngineService(BaseService):
             )
 
         symbol_impact = response.get("impact_context", {}).get("symbol_impact")
-        if symbol_impact:
+        if symbol_impact and not unresolved_requested:
             parts.append(
                 f"Ripple risk is {symbol_impact.get('risk_level', 'unknown')} across "
                 f"{symbol_impact.get('total_files', 0)} related files."
@@ -1487,20 +2112,105 @@ class ContextEngineService(BaseService):
         has_symbol: bool,
         missing_context: List[str],
         change_type: str,
+        symbol_context: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         steps: List[str] = []
 
         if "deep_index" in missing_context:
             steps.append("Run build_deep_index() to unlock symbol-level context and stronger relationship analysis.")
+        if "stale_index" in missing_context:
+            steps.append("Index is stale: call build_deep_index() after file changes to refresh callers and blast radius.")
+        if "parse_error" in missing_context:
+            steps.append(
+                "This file could not be parsed for symbols (syntax error or unsupported construct); "
+                "use get_edit_region() or search_code() and check its syntax."
+            )
+
+        unresolved_symbol = next(
+            (m.split(":", 1)[1] for m in missing_context if m.startswith("symbol:")), None
+        )
+        if unresolved_symbol:
+            if (symbol_context or {}).get("symbol_lookup_unavailable"):
+                language = (symbol_context or {}).get("language") or "this"
+                steps.append(
+                    f"{language} files have no indexed code symbols; use "
+                    "get_edit_region(file_path, start_line=..., end_line=...) "
+                    "or search_code() to find and read the relevant lines."
+                )
+                steps.append(
+                    "Use get_context(target=<file>, intent='file') for file-level "
+                    "context (imports, references, related files)."
+                )
+                return steps[:3]
+            steps.append(
+                f"Symbol '{unresolved_symbol}' was not found in the target scope; "
+                "check file_context for exact names or verify owner= (and pass owner=<Class> when ambiguous)."
+            )
+            elsewhere = (symbol_context or {}).get("found_elsewhere") or []
+            if elsewhere:
+                first = elsewhere[0]
+                file_hint = first.get("file")
+                short = first.get("short_name") or unresolved_symbol
+                owner_hint = short.rsplit(".", 1)[0] if "." in short else None
+                call = f"get_context(target='{file_hint}', symbol='{short.rsplit('.', 1)[-1]}'"
+                if owner_hint:
+                    call += f", owner='{owner_hint}'"
+                if len(elsewhere) > 1:
+                    # Several other files define the same name: mention the
+                    # ambiguity instead of steering the agent to the first.
+                    alternatives = ", ".join(
+                        f"{item.get('short_name') or unresolved_symbol} in {item.get('file')}"
+                        for item in elsewhere[:5]
+                        if isinstance(item, dict)
+                    )
+                    steps.append(
+                        f"Symbol '{unresolved_symbol}' is defined in another file "
+                        f"({len(elsewhere)} matches: {alternatives}); pick one and retry with {call}) or get_symbol_body()."
+                    )
+                else:
+                    steps.append(
+                        f"Symbol '{unresolved_symbol}' is defined in another file; "
+                        f"retry with {call}) or get_symbol_body()."
+                    )
+            steps.append(
+                "Use get_symbol_body() with symbol=/owner= or file_context methods to confirm the symbol exists."
+            )
+            return steps[:3]
+        ambiguous_symbol = next(
+            (m.split(":", 1)[1] for m in missing_context if m.startswith("ambiguous_symbol:")), None
+        )
+        if ambiguous_symbol:
+            steps.append(
+                f"Symbol '{ambiguous_symbol}' matched multiple owners; pass owner=<Class> to scope callers and edit hints."
+            )
+            steps.append("Use file_context classes/methods to identify the intended owner.")
+            return steps[:3]
 
         if intent == "project":
             steps.append("Call get_context() with a file target before changing code.")
-        elif has_symbol and intent in {"before_edit", "impact"}:
+        elif intent == "impact" and not has_symbol:
+            steps.append(
+                "Pass symbol=<name> (and owner= when needed) to scope impact to one symbol instead of file-level impact."
+            )
+            steps.append(
+                "Use get_symbol_body() or file_context methods to choose the symbol before editing."
+            )
+        elif has_symbol and intent in {"file", "before_edit", "impact", "symbol"}:
             steps.append("Inspect direct_callers and related_files before changing the symbol.")
             if change_type in {"rename", "signature_change", "contract_change"}:
                 steps.append("Treat this as a coordinated refactor and update all direct callers in the same patch.")
             steps.append("Read risk_reasons and safe_edit_hints before making a cross-file change.")
             steps.append("Use get_edit_region() only for the exact area you plan to modify.")
+        elif intent == "symbol":
+            steps.append(
+                "Pass symbol=<name> (and owner=<Class> when ambiguous) to get_context to inspect a specific symbol."
+            )
+            steps.append("Use file_context classes/functions/methods to pick a symbol name.")
+        elif intent == "before_edit":
+            steps.append(
+                "Pass symbol=<name> to scope callers and edit hints to one symbol; the current result is file-level only."
+            )
+            steps.append("Use get_symbol_body() or file_context methods to choose the symbol to change.")
         else:
             steps.append("Use search_code() if you need more callers or implementation examples.")
 

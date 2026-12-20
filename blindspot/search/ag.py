@@ -1,11 +1,26 @@
 """
 Search Strategy for The Silver Searcher (ag)
+
+Search semantics: ag skips hidden files and respects .gitignore/.agignore by
+default; configure_excludes entries and .blindspot are passed as --ignore.
+Plain output (no NUL separator) is parsed by base.parse_search_output.
 """
 import shutil
 import subprocess
 from typing import Dict, List, Optional, Tuple
 
-from .base import SearchStrategy, parse_search_output, create_word_boundary_pattern, is_safe_regex_pattern
+from .base import (
+    ALWAYS_EXCLUDED_DIRS,
+    SearchStrategy,
+    parse_search_output,
+    create_word_boundary_pattern,
+    is_safe_regex_pattern,
+    pattern_requires_multiline,
+)
+
+
+# Hard cap so a pathological regex or huge repo cannot hang the MCP server.
+SEARCH_TIMEOUT = 30
 
 class AgStrategy(SearchStrategy):
     """Search strategy using 'The Silver Searcher' (ag) command-line tool."""
@@ -41,6 +56,15 @@ class AgStrategy(SearchStrategy):
             fuzzy: Enable word boundary matching (not true fuzzy search)
             regex: Enable regex pattern matching
         """
+        if fuzzy and regex:
+            raise ValueError("fuzzy and regex are mutually exclusive; pass only one")
+
+        if pattern_requires_multiline(pattern, regex):
+            raise RuntimeError(
+                "ag does not support multiline patterns; "
+                "falling back to another search backend"
+            )
+
         # ag prints line numbers and groups by file by default, which is good.
         # --noheading is used to be consistent with other tools' output format.
         cmd = ['ag', '--noheading']
@@ -97,15 +121,15 @@ class AgStrategy(SearchStrategy):
         exclude_dirs = getattr(self, 'exclude_dirs', [])
         exclude_file_patterns = getattr(self, 'exclude_file_patterns', [])
 
-        for directory in exclude_dirs:
-            normalized = directory.strip()
+        for directory in list(ALWAYS_EXCLUDED_DIRS) + list(exclude_dirs):
+            normalized = str(directory).strip()
             if not normalized or normalized in processed_patterns:
                 continue
             cmd.extend(['--ignore', normalized])
             processed_patterns.add(normalized)
 
-        for pattern in exclude_file_patterns:
-            normalized = pattern.strip()
+        for file_pat in exclude_file_patterns:
+            normalized = str(file_pat).strip()
             if not normalized or normalized in processed_patterns:
                 continue
             if normalized.startswith('!'):
@@ -128,18 +152,20 @@ class AgStrategy(SearchStrategy):
                 encoding='utf-8',
                 errors='replace',
                 check=False,  # Do not raise CalledProcessError on non-zero exit
-                cwd=base_path  # Set working directory to project base path for proper pattern resolution
+                cwd=base_path,  # Set working directory to project base path for proper pattern resolution
+                timeout=SEARCH_TIMEOUT,
             )
-            # We don't check returncode > 1 because ag's exit code behavior
-            # is less standardized than rg/ug. 0 for match, 1 for no match.
-            # Any actual error will likely raise an exception or be in stderr.
             if process.returncode > 1:
-                 raise RuntimeError(f"ag failed with exit code {process.returncode}: {process.stderr}")
+                raise RuntimeError(f"ag failed with exit code {process.returncode}: {process.stderr.strip()}")
 
             return parse_search_output(process.stdout, base_path)
         
-        except FileNotFoundError:
-            raise RuntimeError("'ag' (The Silver Searcher) not found. Please install it and ensure it's in your PATH.")
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"ag timed out after {SEARCH_TIMEOUT}s") from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError("'ag' (The Silver Searcher) not found. Please install it and ensure it's in your PATH.") from exc
+        except RuntimeError:
+            raise
         except Exception as e:
             # Re-raise other potential exceptions like permission errors
-            raise RuntimeError(f"An error occurred while running ag: {e}")
+            raise RuntimeError(f"An error occurred while running ag: {e}") from e

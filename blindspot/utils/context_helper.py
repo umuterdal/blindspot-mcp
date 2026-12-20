@@ -37,6 +37,17 @@ class ContextHelper:
         Returns:
             The base project path, or empty string if not set
         """
+        # A per-request project path (Mcp-Project-Path header) takes
+        # precedence over the session-wide lifespan base_path so services
+        # operate on the header-selected project's files.
+        try:
+            from ..request_context import get_request_project_path
+
+            request_path = get_request_project_path()
+            if request_path:
+                return request_path
+        except Exception:
+            pass
         try:
             return self.ctx.request_context.lifespan_context.base_path
         except AttributeError:

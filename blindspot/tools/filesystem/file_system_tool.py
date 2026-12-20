@@ -72,15 +72,26 @@ class FileSystemTool:
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
 
-        # Try UTF-8 first (most common)
+        # Binary guard: reading a binary blob as UTF-8/latin-1 would return
+        # mojibake where the agent expects source code. Reject NUL bytes
+        # (consistent with the indexer's binary skip).
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
+            with open(file_path, "rb") as raw:
+                if b"\x00" in raw.read(8192):
+                    raise ValueError(f"Binary file is not supported: {file_path}")
+        except OSError as exc:
+            raise ValueError(f"Could not read file: {exc}") from exc
+
+        # UTF-8 with BOM first: plain utf-8 leaves \ufeff at the start of
+        # line 1, shifting the first line's content.
+        try:
+            with open(file_path, 'r', encoding='utf-8-sig') as f:
                 return f.read()
         except UnicodeDecodeError:
             pass
 
         # Try other common encodings
-        encodings = ['utf-8-sig', 'latin-1', 'cp1252', 'iso-8859-1']
+        encodings = ['utf-8', 'latin-1', 'cp1252', 'iso-8859-1']
         for encoding in encodings:
             try:
                 with open(file_path, 'r', encoding=encoding) as f:
@@ -128,6 +139,8 @@ class FileSystemTool:
             '.jsx': 'javascript',
             '.ts': 'typescript',
             '.tsx': 'typescript',
+            '.mts': 'typescript',
+            '.cts': 'typescript',
             '.java': 'java',
             '.cpp': 'cpp',
             '.cxx': 'cpp',

@@ -54,9 +54,13 @@ class LanguageSyntax:
     def is_comment(self, line: str) -> bool:
         """Check if a stripped line is a comment."""
         stripped = line.strip()
-        if stripped.startswith(self.line_comment):
+        if self.line_comment and stripped.startswith(self.line_comment):
             return True
-        if stripped.startswith(self.block_comment_start) or stripped.startswith("*"):
+        if self.block_comment_start and stripped.startswith(self.block_comment_start):
+            return True
+        if self.block_comment_end and stripped.startswith(self.block_comment_end):
+            return True
+        if stripped.startswith("*"):
             return True
         if self.alt_line_comment and stripped.startswith(self.alt_line_comment):
             return True
@@ -66,9 +70,15 @@ class LanguageSyntax:
         """Find class declarations in source code."""
         if not self.class_pattern:
             return []
+        docstring_lines = (
+            self._python_docstring_lines(content) if self.name == "python" else set()
+        )
         results = []
         for m in re.finditer(self.class_pattern, content, re.MULTILINE):
-            info = {"name": m.group("name"), "line": content[:m.start()].count("\n") + 1}
+            line_no = content[:m.start()].count("\n") + 1
+            if self._is_declaration_in_comment_or_doc(content, m.start(), line_no, docstring_lines):
+                continue
+            info = {"name": m.group("name"), "line": line_no}
             if "parent" in m.groupdict() and m.group("parent"):
                 info["extends"] = m.group("parent")
             if "interfaces" in m.groupdict() and m.group("interfaces"):
@@ -80,6 +90,9 @@ class LanguageSyntax:
         """Find function/method declarations in source code."""
         if not self.function_pattern:
             return []
+        docstring_lines = (
+            self._python_docstring_lines(content) if self.name == "python" else set()
+        )
         results = []
         for m in re.finditer(self.function_pattern, content, re.MULTILINE):
             groupdict = m.groupdict()
@@ -91,9 +104,50 @@ class LanguageSyntax:
                         break
             if not name:
                 continue
-            info = {"name": name, "line": content[:m.start()].count("\n") + 1}
+            line_no = content[:m.start()].count("\n") + 1
+            if self._is_declaration_in_comment_or_doc(content, m.start(), line_no, docstring_lines):
+                continue
+            info = {"name": name, "line": line_no}
             results.append(info)
         return results
+
+    def _is_declaration_in_comment_or_doc(
+        self,
+        content: str,
+        match_start: int,
+        line_no: int,
+        docstring_lines: Set[int],
+    ) -> bool:
+        """Return True when a declaration match sits in a comment/docstring."""
+        if line_no in docstring_lines:
+            return True
+        line_start = content.rfind("\n", 0, match_start) + 1
+        line_end = content.find("\n", match_start)
+        line_text = content[line_start: line_end if line_end != -1 else None]
+        stripped = line_text.lstrip()
+        if stripped.startswith(("#", "//", "/*", "*")):
+            return True
+        return self.is_comment(line_text)
+
+    @staticmethod
+    def _python_docstring_lines(content: str) -> Set[int]:
+        """Rough line set of lines that start inside a triple-quoted string."""
+        inside: Optional[str] = None
+        lines: Set[int] = set()
+        for idx, line in enumerate(content.splitlines(), 1):
+            if inside is not None:
+                lines.add(idx)
+            # Toggle on triple-quote delimiters. Good enough to skip
+            # docstring-embedded fake declarations; not a full lexer.
+            for quote in ('"""', "'''"):
+                count = line.count(quote)
+                if inside == quote:
+                    if count % 2 == 1:
+                        inside = None
+                elif inside is None:
+                    if count % 2 == 1:
+                        inside = quote
+        return lines
 
     def classify_usage(self, line: str, symbol: str) -> Optional[str]:
         """Classify how a symbol is used on a line.
@@ -106,6 +160,44 @@ class LanguageSyntax:
         # Skip comments
         if self.is_comment(stripped):
             return None
+
+        # Shell: a function is called when the symbol is the command word
+        # (start of line or after ; && || | then do else). `echo deploy`
+        # mentions deploy as an argument, not as a call, and `source x`/
+        # `. x` are imports only when the symbol is the sourced file name.
+        if self.name == "shell":
+            escaped = re.escape(symbol)
+            if re.match(rf'^(?:source|\.)\s+.*{escaped}', stripped):
+                return "import"
+            # The command word is the first word of a command segment
+            # (start of line or after ; | & && || and block keywords).
+            command_match = re.search(
+                rf'(?:^|[;|&]|&&|\|\||\b(?:then|do|else)\b)\s*(?:if\s+|elif\s+|while\s+|until\s+|!)?{escaped}(?:\s|$|[;|&])',
+                stripped,
+            )
+            if command_match:
+                return "function_call"
+            if re.search(rf'\b{escaped}\b', stripped):
+                return "reference"
+            return None
+
+        # Haskell: application is juxtaposition (`rate 1`), not `rate(...)`.
+        # `import Pricing` is an import; `rate :: ...` is the function's
+        # type signature (a reference, not a call); top-level definitions
+        # (`rate x = ...` / `rate = ...`) are the symbol's own declaration;
+        # any other occurrence applies the function.
+        if self.name == "haskell":
+            escaped = re.escape(symbol)
+            token = rf"(?<![\w']){escaped}(?![\w'])"
+            if re.match(r'^import\b', stripped):
+                return "import" if re.search(token, stripped) else None
+            if not re.search(token, stripped):
+                return None
+            if re.match(rf"^{escaped}(?![\w'])\s*::", stripped):
+                return "reference"
+            if re.match(rf"^{escaped}(?![\w']).*=(?!=)", stripped):
+                return None
+            return "function_call"
 
         # PHP: `use X\Y\Z;` at top of file is an import; `use TraitName;`
         # inside a class body is trait inclusion. Without multi-line context
@@ -126,10 +218,11 @@ class LanguageSyntax:
             if re.search(rf'\b{kw}\b.*\b{re.escape(symbol)}\b', stripped):
                 return "import"
 
-        # Extends/implements
-        if re.search(rf'\b{self.extends_keyword}\s+{re.escape(symbol)}\b', stripped):
+        # Extends/implements. Languages without these keywords (Python)
+        # must not build `\b\s+symbol\b`, which matches almost anything.
+        if self.extends_keyword and re.search(rf'\b{re.escape(self.extends_keyword)}\s+{re.escape(symbol)}\b', stripped):
             return "extends_or_implements"
-        if self.implements_keyword and re.search(rf'\b{self.implements_keyword}\s+.*\b{re.escape(symbol)}\b', stripped):
+        if self.implements_keyword and re.search(rf'\b{re.escape(self.implements_keyword)}\s+.*\b{re.escape(symbol)}\b', stripped):
             return "extends_or_implements"
 
         # Instantiation
@@ -152,8 +245,19 @@ class LanguageSyntax:
             if re.search(rf'{esc_access}{re.escape(symbol)}\b', stripped):
                 return "method_call"
 
-        # Type hint
-        if re.search(rf'\b{re.escape(symbol)}\s+{re.escape(self.variable_prefix)}\w+', stripped):
+        # Python: bare call `foo()` (not a `def foo(` declaration).
+        if self.name == "python":
+            escaped = re.escape(symbol)
+            if re.search(rf'\b{escaped}\s*\(', stripped) and not re.search(
+                rf'\bdef\s+{escaped}\s*\(', stripped
+            ):
+                return "function_call"
+
+        # Type hint (requires a variable prefix such as PHP's `$`; Python
+        # has none, so `\bfoo\s+\w+` would match `for foo in ...`).
+        if self.name != "python" and re.search(
+            rf'\b{re.escape(symbol)}\s+{re.escape(self.variable_prefix)}\w+', stripped
+        ):
             return "type_hint"
 
         # Generic reference
@@ -187,7 +291,7 @@ _PHP = LanguageSyntax(
 
 _PYTHON = LanguageSyntax(
     name="python",
-    extensions=[".py", ".pyw"],
+    extensions=[".py", ".pyw", ".pyi"],
     function_keyword="def",
     class_keyword="class",
     import_keywords=["import", "from"],
@@ -204,8 +308,8 @@ _PYTHON = LanguageSyntax(
     mixin_keywords=[],
     # Split debug tokens to avoid self-triggering static debug scanners.
     debug_functions=["break" + "point(", "pdb.set_" + "trace(", "pr" + "int("],
-    class_pattern=r'class\s+(?P<name>\w+)(?:\((?P<parent>[^)]*)\))?',
-    function_pattern=r'(?:async\s+)?def\s+(?P<name>\w+)\s*\(',
+    class_pattern=r'^\s*class\s+(?P<name>\w+)(?:\((?P<parent>[^)]*)\))?',
+    function_pattern=r'^\s*(?:async\s+)?def\s+(?P<name>\w+)\s*\(',
     import_pattern=r'(?:from\s+\S+\s+)?import\s+(.+)',
     instantiation_pattern=r'(\w+)\(',
 )
@@ -237,7 +341,7 @@ _JAVASCRIPT = LanguageSyntax(
 
 _TYPESCRIPT = LanguageSyntax(
     name="typescript",
-    extensions=[".ts", ".tsx"],
+    extensions=[".ts", ".tsx", ".mts", ".cts"],
     function_keyword="function",
     class_keyword="class",
     import_keywords=["import"],
@@ -355,6 +459,28 @@ _JAVA = LanguageSyntax(
     instantiation_pattern=r'new\s+(\w+)',
 )
 
+_ZIG = LanguageSyntax(
+    name="zig",
+    extensions=[".zig", ".zon"],
+    function_keyword="fn",
+    class_keyword="const",
+    import_keywords=["@import"],
+    visibility_keywords=["pub"],
+    instance_access=".",
+    static_access=".",
+    variable_prefix="",
+    line_comment="//",
+    alt_line_comment=None,
+    extends_keyword="",
+    implements_keyword="",
+    mixin_keywords=[],
+    debug_functions=["@import", "std.debug.print("],
+    class_pattern=r'(?:pub\s+)?const\s+(?P<name>[^\s=]+)\s*=\s*(?:struct|union|enum|opaque)\b',
+    function_pattern=r'(?:pub\s+)?(?:inline\s+)?fn\s+(?P<name>[^\s(]+)\s*\(',
+    import_pattern=r'@import\s*\(\s*"([^"]+)"\s*\)',
+    instantiation_pattern=r'\b(\w+)\s*\{',
+)
+
 _RUBY = LanguageSyntax(
     name="ruby",
     extensions=[".rb"],
@@ -377,6 +503,48 @@ _RUBY = LanguageSyntax(
     instantiation_pattern=r'(\w+)\.new',
 )
 
+_SHELL = LanguageSyntax(
+    name="shell",
+    extensions=[".sh", ".bash", ".zsh"],
+    function_keyword="function",
+    class_keyword="",
+    import_keywords=["source", "."],
+    visibility_keywords=[],
+    instance_access="",
+    static_access="",
+    variable_prefix="$",
+    line_comment="#",
+    block_comment_start="",
+    block_comment_end="",
+    alt_line_comment="#",
+    extends_keyword="",
+    implements_keyword="",
+    mixin_keywords=[],
+    debug_functions=["echo ", "printf "],
+    function_pattern=r'(?:^|\s)(?:function\s+)?(?P<name>[A-Za-z_]\w*)\s*(?:\(\s*\))?\s*\{',
+    import_pattern=r'^\s*(?:source|\.)\s+([^\s;]+)',
+)
+
+_HASKELL = LanguageSyntax(
+    name="haskell",
+    extensions=[".hs"],
+    function_keyword="",
+    class_keyword="data",
+    import_keywords=["import"],
+    visibility_keywords=[],
+    instance_access="",
+    static_access="",
+    variable_prefix="",
+    line_comment="--",
+    block_comment_start="{-",
+    block_comment_end="-}",
+    alt_line_comment=None,
+    extends_keyword="",
+    implements_keyword="",
+    mixin_keywords=[],
+    debug_functions=["Debug.Trace", "trace", "undefined"],
+)
+
 # Registry
 _SYNTAX_MAP: Dict[str, LanguageSyntax] = {
     "php": _PHP,
@@ -388,6 +556,9 @@ _SYNTAX_MAP: Dict[str, LanguageSyntax] = {
     "rust": _RUST,
     "java": _JAVA,
     "ruby": _RUBY,
+    "zig": _ZIG,
+    "shell": _SHELL,
+    "haskell": _HASKELL,
 }
 
 # Extension to language mapping

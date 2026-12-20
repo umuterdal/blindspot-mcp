@@ -14,7 +14,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, Generator, Optional
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 class SQLiteSchemaMismatchError(RuntimeError):
@@ -140,6 +140,20 @@ class SQLiteIndexStore:
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_symbols_short_name ON symbols(short_name)
+            """
+        )
+        # Per-file pending call edges emitted by parsing strategies at index
+        # time. Persisting them lets reindex_file replay every file's calls
+        # after a single file's rows are recreated, so cross-file refs into
+        # (and out of) the reindexed file are not lost by ON DELETE CASCADE.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_calls (
+                file_path TEXT NOT NULL,
+                caller TEXT NOT NULL,
+                called TEXT NOT NULL,
+                PRIMARY KEY (file_path, caller, called)
+            )
             """
         )
         conn.execute(
@@ -276,6 +290,13 @@ class SQLiteIndexStore:
             pass
         try:
             conn.execute("PRAGMA cache_size=-262144")
+        except sqlite3.DatabaseError:
+            pass
+        try:
+            # ON DELETE CASCADE (e.g. files -> symbols/refs on reindex) only
+            # fires when foreign_keys is enabled on the connection, and the
+            # pragma is per-connection, not persistent.
+            conn.execute("PRAGMA foreign_keys=ON")
         except sqlite3.DatabaseError:
             pass
         if for_build:

@@ -44,10 +44,23 @@ class ValidationHelper:
         if not base_path:
             return "Base path not set"
 
-        # Handle absolute paths (especially Windows paths starting with drive letters)
-        if os.path.isabs(file_path) or (len(file_path) > 1 and file_path[1] == ':'):
-            return (f"Absolute file paths like '{file_path}' are not allowed. "
-                    "Please use paths relative to the project root.")
+        # Absolute paths are accepted only when they resolve inside the
+        # project root (Claude Code tools frequently hand out absolute
+        # paths). Outside the root they are rejected like traversal.
+        is_absolute = os.path.isabs(file_path) or (len(file_path) > 1 and file_path[1] == ':')
+        if is_absolute:
+            try:
+                real_file = os.path.realpath(file_path)
+                real_base = os.path.realpath(base_path)
+                common = os.path.commonpath([real_file, real_base])
+            except ValueError:
+                return f"Invalid path: {file_path}"
+            if common != real_base or real_file == real_base:
+                return (
+                    f"Absolute file paths like '{file_path}' are not allowed outside the project. "
+                    "Please use paths relative to the project root."
+                )
+            return None
 
         # Normalize the file path
         norm_path = os.path.normpath(file_path)
@@ -137,30 +150,52 @@ class ValidationHelper:
         Returns:
             Error message if validation fails, None if valid
         """
+        if not isinstance(pattern, str):
+            return f"Search pattern must be a string (got {type(pattern).__name__})"
         if not pattern:
             return "Search pattern cannot be empty"
+        if not regex and not pattern.strip():
+            return "Search pattern cannot be empty (whitespace only)"
 
         if regex:
-            # Basic regex validation - check for potentially dangerous patterns
+            # Shared regex safety check (nested quantifiers / ambiguous
+            # repeated alternations). Backend dialects like \p{L} or
+            # lookbehind are allowed through so the selected tool can report
+            # dialect errors; pure-Python basic search validates its own
+            # pattern with re.compile.
+            try:
+                from ..search.base import (
+                    is_safe_regex_pattern,
+                    uses_backend_regex_syntax,
+                )
+            except Exception:  # pragma: no cover - defensive fallback
+                is_safe_regex_pattern = None
+                uses_backend_regex_syntax = None
+
+            if is_safe_regex_pattern is None:
+                try:
+                    re.compile(pattern)
+                except re.error as e:
+                    return (
+                        f"Invalid regex pattern: {str(e)}. "
+                        "If you intended a literal search, pass regex=False."
+                    )
+                if re.search(r"\(\?[=!<].*\)[+*]", pattern):
+                    return "Potentially dangerous regex pattern detected"
+                return None
+
             try:
                 re.compile(pattern)
             except re.error as e:
+                if uses_backend_regex_syntax(pattern) and is_safe_regex_pattern(pattern):
+                    return None
                 return (
                     f"Invalid regex pattern: {str(e)}. "
                     "If you intended a literal search, pass regex=False."
                 )
 
-            # Check for potentially expensive regex patterns (basic ReDoS protection)
-            dangerous_patterns = [
-                r'\(\?\=.*\)\+',  # Positive lookahead with quantifier
-                r'\(\?\!.*\)\+',  # Negative lookahead with quantifier
-                r'\(\?\<\=.*\)\+',  # Positive lookbehind with quantifier
-                r'\(\?\<\!.*\)\+',  # Negative lookbehind with quantifier
-            ]
-
-            for dangerous in dangerous_patterns:
-                if re.search(dangerous, pattern):
-                    return "Potentially dangerous regex pattern detected"
+            if not is_safe_regex_pattern(pattern):
+                return "Potentially dangerous regex pattern detected"
 
         return None
 
@@ -176,7 +211,7 @@ class ValidationHelper:
         Returns:
             Error message if validation fails, None if valid.
         """
-        if not isinstance(start_index, int):
+        if isinstance(start_index, bool) or not isinstance(start_index, int):
             return "start_index must be an integer"
 
         if start_index < 0:
@@ -185,7 +220,7 @@ class ValidationHelper:
         if max_results is None:
             return None
 
-        if not isinstance(max_results, int):
+        if isinstance(max_results, bool) or not isinstance(max_results, int):
             return "max_results must be an integer when provided"
 
         if max_results <= 0:

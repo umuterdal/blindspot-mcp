@@ -184,8 +184,8 @@ _FRAMEWORK_DEFAULTS: Dict[str, Dict[str, str]] = {
 _LANGUAGE_EXTENSIONS: Dict[str, List[str]] = {
     "php": [".php"],
     "javascript": [".js", ".jsx", ".mjs", ".cjs"],
-    "typescript": [".ts", ".tsx"],
-    "python": [".py", ".pyw"],
+    "typescript": [".ts", ".tsx", ".mts", ".cts"],
+    "python": [".py", ".pyw", ".pyi"],
     "go": [".go"],
     "dart": [".dart"],
     "rust": [".rs"],
@@ -194,6 +194,14 @@ _LANGUAGE_EXTENSIONS: Dict[str, List[str]] = {
     "csharp": [".cs"],
     "ruby": [".rb"],
     "swift": [".swift"],
+    "zig": [".zig", ".zon"],
+    "c": [".c", ".h"],
+    "cpp": [".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh", ".h"],
+    "objective-c": [".m", ".mm"],
+    "shell": [".sh", ".bash", ".zsh"],
+    "lua": [".lua"],
+    "scala": [".scala", ".sc"],
+    "haskell": [".hs"],
 }
 
 # Template extensions per framework
@@ -319,6 +327,36 @@ _DEFAULT_EXCLUDE = {
 }
 
 
+
+_EXT_TO_LANGUAGE: Dict[str, str] = {
+    ext: lang
+    for lang, exts in _LANGUAGE_EXTENSIONS.items()
+    for ext in exts
+}
+
+
+def _detect_language_from_extensions(project_path: str) -> Optional[str]:
+    """Infer the project language from the most common source extension.
+
+    Manifest-based detection misses projects without a package file (for
+    example a standalone .dart or .go folder). Walking source extensions
+    keeps `walk_source_files()` and category classification working there.
+    """
+    counts: Dict[str, int] = {}
+    try:
+        for root, dirs, files in os.walk(project_path):
+            dirs[:] = [d for d in dirs if d not in _DEFAULT_EXCLUDE and not d.startswith(".")]
+            for name in files:
+                ext = os.path.splitext(name)[1].lower()
+                lang = _EXT_TO_LANGUAGE.get(ext)
+                if lang:
+                    counts[lang] = counts.get(lang, 0) + 1
+    except Exception:
+        return None
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda item: (item[1], item[0]))[0]
+
 def _detect_language(project_path: str) -> Optional[str]:
     """Auto-detect project language from common files."""
     indicators = {
@@ -333,6 +371,14 @@ def _detect_language(project_path: str) -> Optional[str]:
         "ruby": ["Gemfile"],
         "csharp": ["*.csproj", "*.sln"],
         "dart": ["pubspec.yaml"],
+        "zig": ["build.zig", "build.zig.zon"],
+        "cpp": ["CMakeLists.txt", "Makefile", "*.cpp", "*.cc", "*.hpp"],
+        "c": ["*.c"],
+        "swift": ["Package.swift", "*.xcodeproj"],
+        "objective-c": ["*.m", "*.mm"],
+        "scala": ["build.sbt"],
+        "haskell": ["stack.yaml", "cabal.project", "*.cabal"],
+        "lua": ["*.rockspec"],
     }
     for lang, files in indicators.items():
         for f in files:
@@ -586,6 +632,8 @@ def get_project_structure(project_path: str) -> ProjectStructure:
 
     # Determine language and framework
     language = config.language or _detect_language(project_path)
+    if language is None:
+        language = _detect_language_from_extensions(project_path)
     framework = config.framework or _detect_framework(project_path, language)
 
     # Build scan dirs: config overrides > framework defaults > empty
@@ -708,10 +756,15 @@ def get_project_structure(project_path: str) -> ProjectStructure:
                     source_ext.append(ext)
     # Always include TS if JS is present and vice versa
     if any(ext in source_ext for ext in [".js", ".jsx"]):
-        for ext in [".ts", ".tsx"]:
+        for ext in [".ts", ".tsx", ".mts", ".cts"]:
             if ext not in source_ext:
                 source_ext.append(ext)
-    if any(ext in source_ext for ext in [".ts", ".tsx"]):
+    # C and C++ projects are interleaved (headers/sources mix freely).
+    if any(ext in source_ext for ext in [".c", ".cpp"]):
+        for ext in _LANGUAGE_EXTENSIONS["c"] + _LANGUAGE_EXTENSIONS["cpp"]:
+            if ext not in source_ext:
+                source_ext.append(ext)
+    if any(ext in source_ext for ext in [".ts", ".tsx", ".mts", ".cts"]):
         for ext in [".js", ".jsx", ".mjs", ".cjs"]:
             if ext not in source_ext:
                 source_ext.append(ext)

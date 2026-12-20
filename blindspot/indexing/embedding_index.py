@@ -33,7 +33,13 @@ import logging
 import math
 import os
 import struct
+import threading
 from typing import Dict, List, Optional, Tuple
+
+try:  # Optional: vectorized cosine similarity when numpy is installed.
+    import numpy as _np  # type: ignore
+except Exception:  # pragma: no cover - optional dependency
+    _np = None
 
 logger = logging.getLogger(__name__)
 
@@ -43,25 +49,68 @@ DEFAULT_MODEL = os.environ.get(
 BATCH_SIZE = 64
 
 
+_backend_lock = threading.Lock()
+_backend = None
+_backend_loaded = False
+_backend_load_failed = False
+
+
+def _embeddings_opted_in() -> bool:
+    flag = os.environ.get("BLINDSPOT_ENABLE_EMBEDDINGS", "").strip().lower()
+    return flag in {"1", "true", "yes", "on"}
+
+
 def embeddings_enabled() -> bool:
     """Return True when the user has opted-in and the backend is available."""
-    flag = os.environ.get("BLINDSPOT_ENABLE_EMBEDDINGS", "").strip().lower()
-    if flag not in {"1", "true", "yes", "on"}:
+    if not _embeddings_opted_in():
         return False
     return _load_backend() is not None
 
 
 def _load_backend():
-    """Import fastembed lazily. Return a loaded model or None."""
-    try:
-        from fastembed import TextEmbedding  # type: ignore
-    except Exception:
+    """Import fastembed lazily and cache the loaded model.
+
+    The model construction is expensive (weight load), so it is built at
+    most once per process. A failed import/load is also memoized so every
+    query does not retry the failing import. Call ``_reset_backend_cache``
+    to clear the cache (tests / model switch).
+    """
+    global _backend, _backend_loaded, _backend_load_failed
+    if _backend_loaded:
+        return _backend
+    if _backend_load_failed:
         return None
-    try:
-        return TextEmbedding(model_name=DEFAULT_MODEL)
-    except Exception as exc:
-        logger.warning("Failed to load embedding model %s: %s", DEFAULT_MODEL, exc)
-        return None
+    with _backend_lock:
+        if _backend_loaded:
+            return _backend
+        if _backend_load_failed:
+            return None
+        backend = None
+        try:
+            from fastembed import TextEmbedding  # type: ignore
+        except Exception:
+            TextEmbedding = None  # type: ignore
+        if TextEmbedding is not None:
+            try:
+                backend = TextEmbedding(model_name=DEFAULT_MODEL)
+            except Exception as exc:
+                logger.warning("Failed to load embedding model %s: %s", DEFAULT_MODEL, exc)
+                backend = None
+        if backend is None:
+            _backend_load_failed = True
+            return None
+        _backend = backend
+        _backend_loaded = True
+        return _backend
+
+
+def _reset_backend_cache() -> None:
+    """Clear the cached backend (used by tests)."""
+    global _backend, _backend_loaded, _backend_load_failed
+    with _backend_lock:
+        _backend = None
+        _backend_loaded = False
+        _backend_load_failed = False
 
 
 def build_embedding_index(conn) -> int:
@@ -70,7 +119,7 @@ def build_embedding_index(conn) -> int:
     Expects ``embeddings`` table. Skips silently when the backend is
     unavailable or when opt-in is off.
     """
-    if not embeddings_enabled():
+    if not _embeddings_opted_in():
         logger.debug("Embedding backend disabled; skipping index build")
         return 0
     backend = _load_backend()
@@ -136,7 +185,14 @@ def query_embeddings(conn, query: str, limit: int = 20) -> List[Tuple[str, float
     Returns an empty list when the backend is unavailable or when the
     embeddings table is empty.
     """
-    if not embeddings_enabled():
+    if not _embeddings_opted_in():
+        return []
+    # Check the table before paying for model load/embedding: a repo with
+    # no embedding rows should return immediately.
+    rows = list(conn.execute(
+        "SELECT symbol_id, dim, vector FROM embeddings"
+    ))
+    if not rows:
         return []
     backend = _load_backend()
     if backend is None:
@@ -148,16 +204,22 @@ def query_embeddings(conn, query: str, limit: int = 20) -> List[Tuple[str, float
     qnorm = math.sqrt(sum(v * v for v in qvec)) or 1.0
     qvec = [v / qnorm for v in qvec]
 
-    rows = list(conn.execute(
-        "SELECT symbol_id, dim, vector FROM embeddings"
-    ))
-    if not rows:
+    score_rows = [row for row in rows if int(row["dim"]) == len(qvec)]
+    if not score_rows:
         return []
+    if _np is not None:
+        qarr = _np.asarray(qvec, dtype=_np.float32)
+        ids = [row["symbol_id"] for row in score_rows]
+        mat = _np.asarray(
+            [struct.unpack(f"{int(row['dim'])}f", row["vector"]) for row in score_rows],
+            dtype=_np.float32,
+        )
+        sims = mat @ qarr
+        order = _np.argsort(-sims)[:limit]
+        return [(ids[int(i)], float(sims[int(i)])) for i in order]
     scores: List[Tuple[str, float]] = []
-    for row in rows:
+    for row in score_rows:
         dim = int(row["dim"])
-        if dim != len(qvec):
-            continue
         vec = struct.unpack(f"{dim}f", row["vector"])
         score = sum(a * b for a, b in zip(qvec, vec))
         scores.append((row["symbol_id"], score))

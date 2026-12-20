@@ -39,14 +39,23 @@ class GenericIntelligenceService(BaseService):
         return None
 
     def _get_resolver(self) -> Optional[SymbolResolver]:
-        """Create a SymbolResolver for the current project."""
+        """Create (or reuse) a SymbolResolver for the current project."""
         base = self._get_project_path()
         if not base:
             return None
 
         structure = get_project_structure(base)
         index_mgr = self.index_manager
-        return SymbolResolver(base, structure, index_mgr)
+        cache_key = (base, id(index_mgr))
+        cached = getattr(self, "_resolver_cache", None)
+        if cached is None:
+            cached = {}
+            self._resolver_cache = cached
+        resolver = cached.get(cache_key)
+        if resolver is None:
+            resolver = SymbolResolver(base, structure, index_mgr)
+            cached[cache_key] = resolver
+        return resolver
 
     def _get_structure(self) -> Optional[ProjectStructure]:
         """Get project structure for the current project."""
@@ -59,7 +68,8 @@ class GenericIntelligenceService(BaseService):
 
     def find_references(self, symbol: str, scope: str = "all",
                         context_filter: Optional[str] = None,
-                        definition_file: Optional[str] = None) -> Dict[str, Any]:
+                        definition_file: Optional[str] = None,
+                        owner: Optional[str] = None) -> Dict[str, Any]:
         """Find all files that reference a symbol.
 
         Uses the deep-index ``refs`` table for cross-file callers and
@@ -72,6 +82,7 @@ class GenericIntelligenceService(BaseService):
             context_filter: Optional class name for caller/context filtering
             definition_file: Optional path of the file that defines the
                 symbol, used to disambiguate same-named methods
+            owner: Optional enclosing class name for owner-qualified lookup
         """
         resolver = self._get_resolver()
         if not resolver:
@@ -82,6 +93,7 @@ class GenericIntelligenceService(BaseService):
             scope,
             context_filter,
             definition_file=definition_file,
+            owner=owner,
         )
         result["status"] = "success"
         return result
@@ -157,7 +169,8 @@ class GenericIntelligenceService(BaseService):
     # ── get_context_for_edit ─────────────────────────────────────
 
     def get_context_for_edit(self, file_path: str,
-                              symbol: Optional[str] = None) -> Dict[str, Any]:
+                              symbol: Optional[str] = None,
+                              owner: Optional[str] = None) -> Dict[str, Any]:
         """Auto-gather ALL context needed before editing a file.
 
         The "external brain" — call this ONCE before editing.
@@ -166,12 +179,14 @@ class GenericIntelligenceService(BaseService):
         Args:
             file_path: File about to be edited
             symbol: Optional symbol to focus on
+            owner: Optional enclosing class name to disambiguate same-named
+                methods
         """
         resolver = self._get_resolver()
         if not resolver:
             return {"status": "error", "message": "Project path not set"}
 
-        return resolver.get_context_for_edit(file_path, symbol)
+        return resolver.get_context_for_edit(file_path, symbol, owner=owner)
 
     def get_symbol_change_context(
         self,

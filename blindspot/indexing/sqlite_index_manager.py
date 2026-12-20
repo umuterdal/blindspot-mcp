@@ -10,6 +10,8 @@ import os
 import re
 import tempfile
 import threading
+import time
+from calendar import timegm
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -57,9 +59,9 @@ class SQLiteIndexManager:
                 return False
 
             self.project_path = project_path
-            project_hash = _hash_project_path(project_path)
-            self.temp_dir = os.path.join(tempfile.gettempdir(), SETTINGS_DIR, project_hash)
-            os.makedirs(self.temp_dir, exist_ok=True)
+            from .paths import per_project_index_dir
+
+            self.temp_dir = per_project_index_dir(project_path)
 
             self.index_path = os.path.join(self.temp_dir, INDEX_FILE_DB)
             legacy_path = os.path.join(self.temp_dir, INDEX_FILE)
@@ -74,6 +76,10 @@ class SQLiteIndexManager:
             self.store = SQLiteIndexStore(self.index_path)
             self.index_builder = SQLiteIndexBuilder(project_path, self.store, additional_excludes)
             self._is_loaded = False
+            self._freshness_cache = None
+            # Drop any shallow file list cached for the previous project so
+            # find_files() cannot return the old repo's paths.
+            self._shallow_file_list = None
             logger.info("SQLite index storage: %s", self.index_path)
             if additional_excludes:
                 logger.info("Additional excludes: %s", additional_excludes)
@@ -93,6 +99,7 @@ class SQLiteIndexManager:
                     stats.get("symbols"),
                 )
                 self._is_loaded = True
+                self._freshness_cache = None
                 return True
             except SQLiteSchemaMismatchError:
                 logger.warning("Schema mismatch detected; recreating database")
@@ -104,6 +111,7 @@ class SQLiteIndexManager:
                     stats.get("symbols"),
                 )
                 self._is_loaded = True
+                self._freshness_cache = None
                 return True
             except Exception as exc:  # pragma: no cover - defensive
                 logger.error("Failed to build SQLite index: %s", exc)
@@ -114,7 +122,7 @@ class SQLiteIndexManager:
         """Validate that an index database exists and schema is current."""
         with self._lock:
             if not self.store:
-                logger.error("Index store not initialized")
+                logger.debug("Deep index store not initialized; build_deep_index not run for this project yet")
                 return False
             try:
                 self.store.initialize_schema()
@@ -171,14 +179,13 @@ class SQLiteIndexManager:
             return False
 
     def find_files(self, pattern: str = "*") -> List[str]:
-        """Find files from the shallow index using glob semantics."""
+        """Find files from the shallow index using shared glob semantics."""
+        from .glob_utils import match_paths
+
         with self._lock:
             if not isinstance(pattern, str):
                 logger.error("Pattern must be a string, got %s", type(pattern))
                 return []
-            pattern = pattern.strip() or "*"
-            norm_pattern = pattern.replace("\\\\", "/").replace("\\", "/")
-            regex = _compile_glob_regex(norm_pattern)
 
             if self._shallow_file_list is None:
                 if not self.load_shallow_index():
@@ -186,9 +193,7 @@ class SQLiteIndexManager:
                         self.load_shallow_index()
 
             files = list(self._shallow_file_list or [])
-            if norm_pattern == "*":
-                return files
-            return [f for f in files if regex.match(f)]
+            return match_paths(files, pattern)
 
     def get_file_summary(self, file_path: str) -> Optional[Dict[str, Any]]:
         """Return summary information for a file from SQLite storage."""
@@ -284,6 +289,7 @@ class SQLiteIndexManager:
                         r.called_symbol_id AS called_symbol_id,
                         cs.short_name AS caller_short_name,
                         cs.line AS caller_line,
+                        cs.end_line AS caller_end_line,
                         cs.type AS caller_type,
                         cf.path AS caller_file,
                         ds.short_name AS called_short_name,
@@ -373,7 +379,7 @@ class SQLiteIndexManager:
                         f.path AS file
                     FROM symbols s
                     JOIN files f ON f.id = s.file_id
-                    WHERE s.type = 'class'
+                    WHERE s.type IN ('class', 'interface', 'enum', 'record', 'struct', 'trait', 'delegate')
                     """
                 ).fetchall()
             return [dict(row) for row in rows]
@@ -410,6 +416,25 @@ class SQLiteIndexManager:
                     """
                 ).fetchall()
             return {row["path"]: int(row["cnt"]) for row in rows}
+
+    def list_file_line_counts(self) -> Dict[str, int]:
+        """Return ``{file_path: line_count}`` from the indexed ``files`` table.
+
+        Snapshot hotspots need line counts for every file; reading them from
+        the index avoids opening and reading every source file in full.
+        """
+        with self._lock:
+            if not self.store or not self._is_loaded:
+                if not self.load_index():
+                    return {}
+            with self.store.connect() as conn:
+                rows = conn.execute(
+                    "SELECT path, line_count FROM files"
+                ).fetchall()
+            return {
+                row["path"]: int(row["line_count"] or 0)
+                for row in rows
+            }
 
     def list_file_imports(self) -> Dict[str, List[str]]:
         """Return ``{file_path: [imports, ...]}`` for every indexed file.
@@ -482,59 +507,100 @@ class SQLiteIndexManager:
 
         # When owner is provided, the callee is namespaced by the class
         # or module name. Match either the exact combined form or a
-        # qualified suffix ending in that form.
+        # qualified suffix ending in that form. LIKE metacharacters (``_``,
+        # ``%``) in identifiers are escaped so ``get_user`` cannot match
+        # ``getXuser``, and suffixes are filtered in Python so matching is
+        # case-sensitive (SQLite LIKE is ASCII case-insensitive).
         if owner:
             qualified = f"{owner}.{called_short_name}"
-            suffix_pattern = f"%.{qualified}"
+            rows = self._select_callees(conn, called_file_path, qualified)
+            return rows
+
+        rows = self._select_callees(conn, called_file_path, called_short_name)
+
+        # Class target: constructor instantiations (``User()``, ``new User``)
+        # are emitted as call edges to a constructor symbol named with the
+        # class's own name (``Class.__init__``, ``Class.__construct``,
+        # ``Class.constructor``, ``Class.Class``, or ``Class.#ctor``).
+        # Looking up the bare class symbol alone therefore returns no
+        # callers. Add those constructor symbols for the same class file
+        # so `symbol="User"` reports instantiation callers too.
+        if "." not in called_short_name:
+            escaped_name = self._escape_like(called_short_name)
+            ctor_pattern = f"{escaped_name}.%"
             if called_file_path:
                 normalized = _normalize_path(called_file_path)
-                rows = conn.execute(
+                candidates = conn.execute(
                     """
-                    SELECT s.symbol_id AS symbol_id
+                    SELECT s.symbol_id AS symbol_id, s.short_name AS short_name,
+                           s.type AS type
                     FROM symbols s
                     JOIN files f ON f.id = s.file_id
-                    WHERE f.path = ? AND (
-                        s.short_name = ?
-                        OR s.short_name LIKE ?
-                    )
+                    WHERE f.path = ? AND s.short_name LIKE ? ESCAPE '\\'
                     """,
-                    (normalized, qualified, suffix_pattern),
+                    (normalized, ctor_pattern),
                 ).fetchall()
             else:
-                rows = conn.execute(
+                candidates = conn.execute(
                     """
-                    SELECT symbol_id FROM symbols
-                    WHERE short_name = ?
-                       OR short_name LIKE ?
+                    SELECT symbol_id, short_name, type FROM symbols
+                    WHERE short_name LIKE ? ESCAPE '\\'
                     """,
-                    (qualified, suffix_pattern),
+                    (ctor_pattern,),
                 ).fetchall()
-            return [row["symbol_id"] for row in rows]
+            for row in candidates:
+                short = row["short_name"] or ""
+                last = short.rsplit(".", 1)[-1]
+                if (
+                    (row["type"] == "constructor" or last in _CONSTRUCTOR_SHORT_NAMES)
+                    and row["symbol_id"] not in rows
+                ):
+                    rows.append(row["symbol_id"])
+        return rows
 
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def _select_callees(
+        self,
+        conn,
+        called_file_path: Optional[str],
+        name: str,
+    ) -> List[str]:
+        """Return symbol ids whose short_name equals ``name`` or ends with ``.name``."""
+        escaped = self._escape_like(name)
+        suffix_pattern = f"%.{escaped}"
+        suffix_exact = f".{name}"
         if called_file_path:
             normalized = _normalize_path(called_file_path)
             rows = conn.execute(
                 """
-                SELECT s.symbol_id AS symbol_id
+                SELECT s.symbol_id AS symbol_id, s.short_name AS short_name
                 FROM symbols s
                 JOIN files f ON f.id = s.file_id
                 WHERE f.path = ? AND (
                     s.short_name = ?
-                    OR s.short_name LIKE ?
+                    OR s.short_name LIKE ? ESCAPE '\\'
                 )
                 """,
-                (normalized, called_short_name, f"%.{called_short_name}"),
+                (normalized, name, suffix_pattern),
             ).fetchall()
         else:
             rows = conn.execute(
                 """
-                SELECT symbol_id FROM symbols
+                SELECT symbol_id, short_name FROM symbols
                 WHERE short_name = ?
-                   OR short_name LIKE ?
+                   OR short_name LIKE ? ESCAPE '\\'
                 """,
-                (called_short_name, f"%.{called_short_name}"),
+                (name, suffix_pattern),
             ).fetchall()
-        return [row["symbol_id"] for row in rows]
+        matched = []
+        for row in rows:
+            short = row["short_name"] or ""
+            if short == name or short.endswith(suffix_exact):
+                matched.append(row["symbol_id"])
+        return matched
 
     def find_cochanged_files(self, file_path: str, limit: int = 8) -> List[Dict[str, Any]]:
         """Return files that historically changed together with ``file_path``.
@@ -651,6 +717,211 @@ class SQLiteIndexManager:
                 "timestamp": metadata.get("timestamp"),
             }
 
+    _FRESHNESS_CACHE_TTL = 15.0
+
+    def get_index_freshness(
+        self,
+        max_samples: int = 5,
+        focus_files: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Compare the indexed files' mtimes against the index build time.
+
+        Returns a small dict:
+            status: "fresh" | "stale" | "unknown"
+            index_built_at: ISO timestamp from index metadata (or None)
+            changed_files: number of indexed files modified after the build
+            examples: up to ``max_samples`` relative paths changed since build
+
+        The result is cached briefly (``_FRESHNESS_CACHE_TTL`` seconds) so
+        repeated ``get_context`` calls do not stat every indexed file on each
+        request; explicit rebuilds and project switches invalidate the cache.
+        ``focus_files`` (e.g. the file under edit) are always re-checked even
+        on a cache hit, so an edit made within the TTL still reports stale.
+        """
+        with self._lock:
+            now = time.monotonic()
+            cached = getattr(self, "_freshness_cache", None)
+            cache_key = (self.project_path, self.index_path, self._is_loaded)
+            if (
+                cached
+                and cached.get("at") is not None
+                and now - cached["at"] < self._FRESHNESS_CACHE_TTL
+                and cached.get("key") == cache_key
+                and cached.get("max_samples") == max_samples
+            ):
+                focus_changed = self._focus_files_changed(
+                    cached.get("build_epoch"), focus_files,
+                    cached.get("mtime_slack", 1.0),
+                )
+                tree_changed = (
+                    cached.get("tree_fingerprint") is not None
+                    and self._project_tree_fingerprint() != cached.get("tree_fingerprint")
+                )
+                if not focus_changed and not tree_changed:
+                    return dict(cached["value"])
+                # Focus file or directory listing changed inside the TTL:
+                # drop the cached result and recompute below so added files
+                # and edits report stale.
+                self._freshness_cache = None
+
+            if not self.store or not self._is_loaded:
+                return {"status": "unknown", "changed_files": 0, "examples": []}
+            try:
+                with self.store.connect() as conn:
+                    metadata = self.store.get_metadata(conn, "index_metadata") or {}
+            except SQLiteSchemaMismatchError:
+                return {"status": "unknown", "changed_files": 0, "examples": []}
+
+            built_at = metadata.get("timestamp")
+            if not built_at:
+                return {"status": "unknown", "changed_files": 0, "examples": []}
+            # Prefer the builder's high-resolution epoch when present: the
+            # ISO timestamp is second-granular, and edits landing within the
+            # same second as the build were previously missed by the +1
+            # tolerance below.
+            build_epoch = None
+            built_epoch_value = metadata.get("built_epoch")
+            if isinstance(built_epoch_value, (int, float)):
+                build_epoch = float(built_epoch_value)
+            if build_epoch is None:
+                try:
+                    build_epoch = float(timegm(time.strptime(built_at, "%Y-%m-%dT%H:%M:%SZ")))
+                except (ValueError, TypeError):
+                    return {"status": "unknown", "index_built_at": built_at, "changed_files": 0, "examples": []}
+            # Keep the small mtime slack only for the legacy ISO fallback;
+            # a precise built_epoch compares directly.
+            mtime_slack = 0.0 if isinstance(built_epoch_value, (int, float)) else 1.0
+            stale_after = build_epoch + mtime_slack
+
+            project_path = self.project_path or metadata.get("project_path") or ""
+            if not project_path or not os.path.isdir(project_path):
+                return {"status": "unknown", "index_built_at": built_at, "changed_files": 0, "examples": []}
+
+            try:
+                indexed_files = self.list_indexed_files()
+            except Exception:
+                indexed_files = []
+
+            changed = 0
+            examples: List[str] = []
+            for rel_path in indexed_files:
+                abs_path = os.path.join(project_path, rel_path)
+                try:
+                    mtime = os.path.getmtime(abs_path)
+                except OSError:
+                    # Indexed file was removed or is unreadable after indexing.
+                    changed += 1
+                    if len(examples) < max_samples:
+                        examples.append(rel_path)
+                    continue
+                if mtime > stale_after:
+                    changed += 1
+                    if len(examples) < max_samples:
+                        examples.append(rel_path)
+
+            # New source files added after indexing are invisible to the
+            # mtime check above; compare the builder's current file list.
+            # Files known to have failed parsing at build time count as seen
+            # until they change (mtime newer than recorded), so one broken
+            # file does not keep the index permanently "stale".
+            added: List[str] = []
+            try:
+                failed_files = metadata.get("failed_files") or {}
+                if self.index_builder is not None:
+                    current_files = {
+                        os.path.relpath(p, project_path).replace("\\\\", "/").replace("\\", "/")
+                        for p in self.index_builder._get_supported_files()
+                    }
+                    indexed = set(indexed_files)
+                    new_candidates = sorted(current_files - indexed)
+                    for rel in new_candidates:
+                        if rel in failed_files:
+                            recorded = failed_files.get(rel)
+                            try:
+                                mtime = os.path.getmtime(os.path.join(project_path, rel))
+                            except OSError:
+                                continue
+                            if recorded is None or mtime <= stale_after:
+                                # Unchanged since the failed parse attempt.
+                                continue
+                        added.append(rel)
+            except Exception:  # pragma: no cover - best effort
+                added = []
+            if added:
+                changed += len(added)
+                examples.extend(added[: max(0, max_samples - len(examples))])
+
+            value = {
+                "status": "stale" if changed else "fresh",
+                "index_built_at": built_at,
+                "changed_files": changed,
+                "added_files": len(added),
+                "examples": examples,
+            }
+            self._freshness_cache = {
+                "at": now,
+                "key": cache_key,
+                "max_samples": max_samples,
+                "build_epoch": build_epoch,
+                "mtime_slack": mtime_slack,
+                "tree_fingerprint": self._project_tree_fingerprint(),
+                "value": dict(value),
+            }
+            return value
+
+    def _project_tree_fingerprint(self) -> Tuple[int, int]:
+        """Cheap directory-listing fingerprint: (dir count, newest dir mtime_ns).
+
+        A directory's mtime changes when a file is added/removed/renamed in
+        it, so comparing this fingerprint on a freshness-cache hit detects new
+        files even inside the cache TTL without stat-ing every file.
+        """
+        if not self.project_path or not os.path.isdir(self.project_path):
+            return (0, 0)
+        newest = 0
+        count = 0
+        file_filter = getattr(self.index_builder, "file_filter", None)
+        try:
+            for root, dirs, _files in os.walk(self.project_path):
+                if file_filter is not None:
+                    dirs[:] = [
+                        d for d in dirs
+                        if not file_filter.should_exclude_directory(
+                            d, os.path.relpath(os.path.join(root, d), self.project_path)
+                        )
+                    ]
+                else:
+                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                count += 1
+                try:
+                    mtime_ns = os.stat(root).st_mtime_ns
+                except OSError:
+                    continue
+                if mtime_ns > newest:
+                    newest = mtime_ns
+        except OSError:
+            return (0, 0)
+        return (count, newest)
+
+    def _focus_files_changed(
+        self,
+        build_epoch: Optional[float],
+        focus_files: Optional[List[str]],
+        mtime_slack: float = 1.0,
+    ) -> bool:
+        """Return True when any focus file changed after ``build_epoch``."""
+        if not build_epoch or not focus_files or not self.project_path:
+            return False
+        stale_after = build_epoch + mtime_slack
+        for rel_path in focus_files:
+            try:
+                mtime = os.path.getmtime(os.path.join(self.project_path, rel_path))
+            except OSError:
+                return True
+            if mtime > stale_after:
+                return True
+        return False
+
     def cleanup(self) -> None:
         """Reset internal state."""
         with self._lock:
@@ -661,34 +932,13 @@ class SQLiteIndexManager:
             self.index_path = None
             self._shallow_file_list = None
             self._is_loaded = False
+            self._freshness_cache = None
 
 
 def _hash_project_path(project_path: str) -> str:
     import hashlib
 
     return hashlib.md5(project_path.encode()).hexdigest()[:12]
-
-
-def _compile_glob_regex(pattern: str):
-    i = 0
-    out = []
-    special = ".^$+{}[]|()"
-    while i < len(pattern):
-        c = pattern[i]
-        if c == "*":
-            if i + 1 < len(pattern) and pattern[i + 1] == "*":
-                out.append(".*")
-                i += 2
-                continue
-            out.append("[^/]*")
-        elif c == "?":
-            out.append("[^/]")
-        elif c in special:
-            out.append("\\" + c)
-        else:
-            out.append(c)
-        i += 1
-    return re.compile("^" + "".join(out) + "$")
 
 
 def _normalize_path(path: str) -> str:
@@ -710,6 +960,19 @@ def _safe_json_loads(value: Any) -> List[Any]:
         return []
 
 
+# Valid symbol names: identifier segments separated by dots, where an
+# identifier may start with a letter/underscore/$ (Unicode letters allowed,
+# e.g. Turkish "ödemeAl") and continue with word characters/$. The C#
+# strategy emits `#ctor` for constructors, so that segment is allowed too.
+# Rejects code fragments such as "s() {" that parse failures can leak in.
+_VALID_SYMBOL_NAME = re.compile(
+    r'^(?:[^\W\d]\w*|\$[\w$]*)(?:\.(?:[^\W\d]\w*|\$[\w$]*|#ctor))*$'
+)
+
+_CLASS_LIKE_TYPES = frozenset({"class", "interface", "enum", "record", "struct", "delegate", "trait"})
+_CONSTRUCTOR_SHORT_NAMES = frozenset({"__init__", "__construct", "constructor", "#ctor"})
+
+
 def _categorize_symbols(symbol_rows) -> Dict[str, List[Dict[str, Any]]]:
     functions: List[Dict[str, Any]] = []
     classes: List[Dict[str, Any]] = []
@@ -718,16 +981,23 @@ def _categorize_symbols(symbol_rows) -> Dict[str, List[Dict[str, Any]]]:
     for row in symbol_rows:
         short_name = row["short_name"] or ""
 
+        # Synthetic file-scope callers are not real symbols; keep them out
+        # of file summaries (they only carry cross-file call edges).
+        if short_name == "__file_scope__":
+            continue
+
         # Skip symbols with invalid names (broken parsing artifacts)
         # Valid identifiers: start with letter/$/_, contain only word chars/$
-        # Also allow Class.method format for methods
-        if short_name and not re.match(r'^[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*$', short_name):
+        # Also allow Class.method format for methods. Unicode identifiers
+        # (e.g. Turkish "ÖdemeService.ödemeAl") must pass through untouched.
+        if short_name and not _VALID_SYMBOL_NAME.fullmatch(short_name):
             continue
 
         symbol_type = row["type"]
         called_by = _safe_json_loads(row["called_by"])
         info = {
             "name": short_name,
+            "type": symbol_type,
             "called_by": called_by,
             "line": row["line"],
             "end_line": row["end_line"],
@@ -735,18 +1005,22 @@ def _categorize_symbols(symbol_rows) -> Dict[str, List[Dict[str, Any]]]:
             "docstring": row["docstring"],
         }
 
-        signature = row["signature"] or ""
-        if signature.startswith("def ") and "::" in signature:
+        # Prefer the stored symbol type. Signature-based heuristics only
+        # remain as a fallback for rows written before `type` was reliable:
+        # Python methods carry a "def ..." signature, so checking the
+        # signature first wrongly moved every Python method into functions.
+        if symbol_type == "method":
             methods.append(info)
-        elif signature.startswith("def "):
-            functions.append(info)
-        elif signature.startswith("class ") or symbol_type == "class":
+        elif symbol_type in _CLASS_LIKE_TYPES:
             classes.append(info)
+        elif symbol_type in ("function", "constructor", "property"):
+            functions.append(info)
         else:
-            if symbol_type == "method":
-                methods.append(info)
-            elif symbol_type == "class":
+            signature = row["signature"] or ""
+            if signature.startswith("class "):
                 classes.append(info)
+            elif signature.startswith("def ") and "." in short_name:
+                methods.append(info)
             else:
                 functions.append(info)
 
@@ -767,14 +1041,45 @@ def _rrf_blend(
     limit: int,
     k: int = 60,
 ) -> List[tuple]:
-    """Reciprocal Rank Fusion of two ``(symbol_id, score)`` rankings."""
+    """Rank-fuse BM25 and cosine rankings on the BM25 score scale.
+
+    Pure Reciprocal Rank Fusion produces scores around ``1/(60+rank)``
+    (~0.01-0.03), but downstream query resolution applies a ``score < 0.5``
+    relevance gate calibrated for BM25 magnitudes (~0.5-3.0). Blending the
+    rank positions *after* normalizing each list to [0, 1] and rescaling by
+    the top BM25 score keeps the fused ordering while preserving a
+    comparable score scale, so enabling embeddings cannot zero out query
+    resolution.
+    """
+    if not bm25 and not embeddings:
+        return []
+    bm25_scores = {sid: float(score) for sid, score in bm25}
+    bm25_max = max(bm25_scores.values()) if bm25_scores else 0.0
+    scale = bm25_max if bm25_max > 0 else 1.0
+
+    bm25_rank = {sid: rank for rank, (sid, _) in enumerate(bm25)}
+    emb_rank = {sid: rank for rank, (sid, _) in enumerate(embeddings)}
+    bm25_n = max(1, len(bm25))
+    emb_n = max(1, len(embeddings))
+
     fused: Dict[str, float] = {}
-    for rank, (sid, _) in enumerate(bm25):
-        fused[sid] = fused.get(sid, 0.0) + 1.0 / (k + rank + 1)
-    for rank, (sid, _) in enumerate(embeddings):
-        fused[sid] = fused.get(sid, 0.0) + 1.0 / (k + rank + 1)
+    for sid in set(bm25_rank) | set(emb_rank):
+        lexical = 0.0
+        if sid in bm25_rank:
+            # Rank-decayed lexical score, keeping lexical magnitudes.
+            lexical = bm25_scores.get(sid, 0.0) / scale
+            lexical = lexical * 0.7 + 0.3 * (1.0 - bm25_rank[sid] / bm25_n)
+        semantic = 0.0
+        if sid in emb_rank:
+            semantic = 1.0 - emb_rank[sid] / emb_n
+        # Lexical evidence dominates; semantic reinforces or rescues.
+        weight = 0.65 if sid in bm25_rank else 0.35
+        if sid in emb_rank and sid not in bm25_rank:
+            fused[sid] = semantic * weight
+        else:
+            fused[sid] = (lexical + 0.35 * semantic) * weight / 0.65
     ordered = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)
-    return ordered[:limit]
+    return [(sid, score * scale if sid in bm25_rank else score * scale) for sid, score in ordered[:limit]]
 
 
 # Type weights used by the intent reranker. Methods on classes are the

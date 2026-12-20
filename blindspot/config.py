@@ -99,6 +99,8 @@ EXTENSION_LANGUAGE_MAP: Dict[str, str] = {
     ".cjs": "javascript",
     ".ts": "typescript",
     ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
     ".py": "python",
     ".pyw": "python",
     ".go": "go",
@@ -187,22 +189,42 @@ def load_config(project_path: str) -> BlindspotConfig:
     return config
 
 
-# Module-level cache: project_path -> BlindspotConfig
-_config_cache: Dict[str, BlindspotConfig] = {}
+# Module-level cache: project_path -> (signature, BlindspotConfig)
+_config_cache: Dict[str, Any] = {}
+
+
+def _config_signature(project_path: str) -> Optional[tuple]:
+    """Return an mtime signature over the config candidates, or None."""
+    for name in (".blindspot.yaml", ".blindspot.yml", ".blindspot.json"):
+        candidate = os.path.join(project_path, name)
+        try:
+            stat = os.stat(candidate)
+            return (candidate, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            continue
+    return None
 
 
 def get_config(project_path: str) -> BlindspotConfig:
-    """Get Blindspot configuration with caching.
+    """Get Blindspot configuration with mtime-aware caching.
+
+    The cached entry is invalidated when the project config file appears,
+    disappears, or changes size/mtime, so an edited ``.blindspot.yaml`` is
+    picked up without restarting the server.
 
     Args:
         project_path: Absolute path to the project root
 
     Returns:
-        Cached BlindspotConfig instance
+        Cached BlindspotConfig instance (or a freshly loaded one)
     """
-    if project_path not in _config_cache:
-        _config_cache[project_path] = load_config(project_path)
-    return _config_cache[project_path]
+    signature = _config_signature(project_path)
+    cached = _config_cache.get(project_path)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    config = load_config(project_path)
+    _config_cache[project_path] = (signature, config)
+    return config
 
 
 def clear_config_cache(project_path: Optional[str] = None) -> None:

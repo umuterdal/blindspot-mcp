@@ -171,9 +171,354 @@ FIXTURES = [
         },
         "expect_not_in": {
             "direct_callers": {"app/order_service.py"},
+            "related_files": {"app/order_service.py"},
+            "symbol_callers": {"app/order_service.py"},
         },
         "expect": {
             "related_files": {"app/models.py", "app/user_service.py"},
+        },
+    },
+    {
+        # Class-level query must include constructor instantiations and must
+        # not leak sibling-class impact files into related_files.
+        "name": "python_class_target_callers",
+        "path": "evals/fixtures/python_ambiguous_method",
+        "request": {
+            "target": "app/models.py",
+            "intent": "before_edit",
+            "symbol": "User",
+            "include_source": False,
+        },
+        "expect_exact": {
+            "direct_callers": {"app/user_service.py"},
+        },
+        "expect_not_in": {
+            "direct_callers": {"app/order_service.py"},
+            "related_files": {"app/order_service.py"},
+            "symbol_callers": {"app/order_service.py"},
+        },
+        "expect": {
+            "related_files": {"app/models.py", "app/user_service.py"},
+        },
+    },
+    {
+        "name": "ts_variable_bound_calls",
+        "path": "evals/fixtures/ts_variable_bound_calls",
+        "request": {
+            "target": "src/services/payment.service.ts",
+            "intent": "before_edit",
+            "symbol": "charge",
+            "owner": "PaymentService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/orders/orders.controller.ts"},
+        },
+    },
+    {
+        "name": "ts_constructor_body_di",
+        "path": "evals/fixtures/ts_constructor_body_di",
+        "request": {
+            "target": "src/services.ts",
+            "intent": "before_edit",
+            "symbol": "findById",
+            "owner": "UsersService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/classic.controller.ts", "src/mixed.controller.ts"},
+        },
+    },
+    {
+        "name": "ts_nestjs_impact",
+        "path": "evals/fixtures/ts_nestjs_impact",
+        "request": {
+            "target": "src/users/users.service.ts",
+            "intent": "before_edit",
+            "symbol": "findById",
+            "owner": "UsersService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/users/users.controller.ts"},
+        },
+    },
+    {
+        "name": "php_legacy_di_impact",
+        "path": "evals/fixtures/php_legacy_di_impact",
+        "request": {
+            "target": "app/Services/PaymentService.php",
+            "intent": "before_edit",
+            "symbol": "charge",
+            "owner": "PaymentService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"app/Http/LegacyCtorController.php"},
+        },
+    },
+    {
+        "name": "php_procedural_impact",
+        "path": "evals/fixtures/php_procedural_impact",
+        "request": {
+            "target": "app/Services/PaymentService.php",
+            "intent": "before_edit",
+            "symbol": "charge",
+            "owner": "PaymentService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"app/Http/CheckoutController.php"},
+        },
+        # SessionWorker declares its own `__construct`; a scan-only match on
+        # that declaration line is NOT a reference to PaymentService.charge.
+        "expect_not_in": {
+            "indirect_dependents": {"app/Jobs/SessionWorker.php"},
+            "related_files": {"app/Jobs/SessionWorker.php"},
+        },
+    },
+    {
+        "name": "kotlin_non_ascii_impact",
+        "path": "evals/fixtures/kotlin_non_ascii",
+        "request": {
+            "target": "src/ÖdemeService.kt",
+            "intent": "before_edit",
+            "symbol": "ödemeAl",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/SiparişController.kt"},
+        },
+    },
+    {
+        "name": "java_non_ascii_impact",
+        "path": "evals/fixtures/java_non_ascii",
+        "request": {
+            "target": "src/main/java/com/örnek/service/ÖdemeService.java",
+            "intent": "before_edit",
+            "symbol": "ödemeAl",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/main/java/com/örnek/controller/SiparişController.java"},
+        },
+    },
+    {
+        "name": "ruby_rails_impact",
+        "path": "evals/fixtures/ruby_rails_impact",
+        "request": {
+            "target": "app/services/pricing_service.rb",
+            "intent": "before_edit",
+            "symbol": "rate_for",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"app/controllers/checkout_controller.rb"},
+            "indirect_dependents": {"test/checkout_controller_test.rb"},
+        },
+    },
+    {
+        "name": "rust_impact",
+        "path": "evals/fixtures/rust_impact",
+        "request": {
+            "target": "src/pricing.rs",
+            "intent": "before_edit",
+            "symbol": "rate_for",
+            "owner": "Pricing",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/checkout.rs"},
+            "indirect_dependents": {"src/checkout_test.rs"},
+        },
+    },
+    {
+        "name": "python_non_ascii_impact",
+        "path": "evals/fixtures/python_non_ascii",
+        "request": {
+            "target": "src/ödeme.py",
+            "intent": "before_edit",
+            "symbol": "ödemeAl",
+            "owner": "ÖdemeService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/sipariş.py"},
+        },
+    },
+    {
+        "name": "js_non_ascii_impact",
+        "path": "evals/fixtures/js_non_ascii",
+        "request": {
+            "target": "src/services.js",
+            "intent": "before_edit",
+            "symbol": "ödemeAl",
+            "owner": "ÖdemeService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/controller.js"},
+        },
+    },
+    {
+        "name": "ts_non_ascii_impact",
+        "path": "evals/fixtures/ts_non_ascii",
+        "request": {
+            "target": "src/services.ts",
+            "intent": "before_edit",
+            "symbol": "pay",
+            "owner": "ÖdemeService",
+            "include_source": False,
+        },
+        "expect": {
+            "direct_callers": {"src/orders.controller.ts"},
+        },
+    },
+    {
+        "name": "cpp_impact",
+        "path": "evals/fixtures/cpp_impact",
+        "request": {
+            "target": "src/pricing.cpp",
+            "intent": "before_edit",
+            "symbol": "rateFor",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/checkout.cpp"},
+            "indirect_dependents": {"src/checkout_test.cpp"},
+        },
+    },
+    {
+        "name": "objective_c_impact",
+        "path": "evals/fixtures/objective_c_impact",
+        "request": {
+            "target": "src/Pricing.m",
+            "intent": "before_edit",
+            "symbol": "rateFor",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/Checkout.m"},
+            "indirect_dependents": {"src/CheckoutTests.m"},
+        },
+    },
+    {
+        "name": "csharp_impact",
+        "path": "evals/fixtures/csharp_impact",
+        "request": {
+            "target": "src/PricingService.cs",
+            "intent": "before_edit",
+            "symbol": "RateFor",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/Checkout.cs"},
+            "indirect_dependents": {"src/CheckoutTests.cs"},
+        },
+    },
+    {
+        "name": "zig_impact",
+        "path": "evals/fixtures/zig_impact",
+        "request": {
+            "target": "src/pricing.zig",
+            "intent": "before_edit",
+            "symbol": "rateFor",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/checkout.zig"},
+            "indirect_dependents": {"src/checkout_test.zig"},
+        },
+    },
+    {
+        "name": "shell_impact",
+        "path": "evals/fixtures/shell_impact",
+        "request": {
+            "target": "scripts/deploy.sh",
+            "intent": "before_edit",
+            "symbol": "deploy",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"scripts/check_deploy.sh", "scripts/main.sh"},
+        },
+        "expect_not_in": {
+            "direct_callers": {"scripts/deploy.sh"},
+        },
+    },
+    {
+        "name": "swift_impact",
+        "path": "evals/fixtures/swift_impact",
+        "request": {
+            "target": "Sources/Pricing.swift",
+            "intent": "before_edit",
+            "symbol": "rateFor",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"Sources/Checkout.swift"},
+            "indirect_dependents": {"Tests/CheckoutTests.swift"},
+        },
+    },
+    {
+        "name": "lua_impact",
+        "path": "evals/fixtures/lua_impact",
+        "request": {
+            "target": "lua/pricing.lua",
+            "intent": "before_edit",
+            "symbol": "rate",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"lua/checkout.lua"},
+        },
+    },
+    {
+        "name": "scala_impact",
+        "path": "evals/fixtures/scala_impact",
+        "request": {
+            "target": "src/PricingService.scala",
+            "intent": "before_edit",
+            "symbol": "rateFor",
+            "owner": "PricingService",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/CheckoutService.scala"},
+        },
+        "expect_not_in": {
+            "direct_callers": {"src/PricingService.scala"},
+        },
+    },
+    {
+        "name": "haskell_impact",
+        "path": "evals/fixtures/haskell_impact",
+        "request": {
+            "target": "src/Pricing.hs",
+            "intent": "before_edit",
+            "symbol": "rate",
+            "include_source": False,
+            "change_type": "signature_change",
+        },
+        "expect": {
+            "direct_callers": {"src/Order.hs"},
+            "indirect_dependents": {"src/OrderTest.hs"},
         },
     },
 ]
@@ -217,14 +562,26 @@ def _evaluate_fixture(root: Path, fixture: dict[str, Any]) -> dict[str, Any]:
         )
 
     # Exact-set precision: the produced set must equal the expected set.
+    produced_sets = {
+        "direct_callers": direct_files,
+        "indirect_dependents": indirect_files,
+        "related_files": related_files,
+        "symbol_callers": {
+            item.get("file")
+            for item in (result.get("symbol_context") or {}).get("callers", [])
+            if isinstance(item, dict)
+        },
+    }
     for key, expected_set in expected_exact.items():
-        produced = direct_files if key == "direct_callers" else indirect_files if key == "indirect_dependents" else related_files
-        checks[f"{key}_exact"] = produced == expected_set
+        produced = produced_sets.get(key)
+        checks[f"{key}_exact"] = produced is not None and produced == expected_set
 
     # False-positive bound: the forbidden files must not appear.
     for key, forbidden in expected_not_in.items():
-        produced = direct_files if key == "direct_callers" else indirect_files if key == "indirect_dependents" else related_files
-        checks[f"{key}_no_false_positives"] = forbidden.isdisjoint(produced)
+        produced = produced_sets.get(key)
+        checks[f"{key}_no_false_positives"] = (
+            produced is not None and forbidden.isdisjoint(produced)
+        )
 
     return {
         "fixture": fixture["name"],

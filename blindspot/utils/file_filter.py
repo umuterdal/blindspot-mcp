@@ -6,6 +6,7 @@ that need to determine which files and directories should be processed or exclud
 """
 
 import fnmatch
+import os
 from pathlib import Path
 from typing import List, Optional, Set
 
@@ -25,17 +26,20 @@ class FileFilter:
         self.exclude_dirs = set(FILTER_CONFIG["exclude_directories"])
         self.exclude_files = set(FILTER_CONFIG["exclude_files"])
         self.supported_extensions = set(FILTER_CONFIG["supported_extensions"])
+        self.supported_filenames = set(FILTER_CONFIG.get("supported_filenames", ()))
         
         # Add user-defined exclusions
         if additional_excludes:
             self.exclude_dirs.update(additional_excludes)
     
-    def should_exclude_directory(self, dir_name: str) -> bool:
+    def should_exclude_directory(self, dir_name: str, relative_path: Optional[str] = None) -> bool:
         """
         Check if directory should be excluded from processing.
         
         Args:
-            dir_name: Directory name to check
+            dir_name: Directory name (basename) to check
+            relative_path: Optional project-relative POSIX path of the
+                directory, used for patterns that contain ``/``.
             
         Returns:
             True if directory should be excluded, False otherwise
@@ -43,9 +47,25 @@ class FileFilter:
         # Skip hidden directories except for specific allowed ones
         if dir_name.startswith('.') and dir_name not in {'.env', '.gitignore'}:
             return True
-            
-        # Check against exclude patterns
-        return dir_name in self.exclude_dirs
+
+        rel = None
+        if relative_path:
+            rel = relative_path.replace('\\', '/').replace('\\', '/').strip('/')
+            while rel.startswith('./'):
+                rel = rel[2:]
+        for pattern in self.exclude_dirs:
+            if not isinstance(pattern, str) or not pattern:
+                continue
+            pat = pattern.replace('\\', '/').replace('\\', '/')
+            if '/' in pat:
+                if rel and fnmatch.fnmatch(rel, pat.strip('/')):
+                    return True
+                # Also allow matching the directory suffix of the path.
+                if rel and fnmatch.fnmatch(rel, '*/' + pat.strip('/')):
+                    return True
+            elif fnmatch.fnmatch(dir_name, pat):
+                return True
+        return False
     
     def should_exclude_file(self, file_path: Path) -> bool:
         """
@@ -57,12 +77,14 @@ class FileFilter:
         Returns:
             True if file should be excluded, False otherwise
         """
-        # Extension check - only process supported file types
-        if file_path.suffix.lower() not in self.supported_extensions:
+        # Extension check - only process supported file types (extensionless
+        # project files such as Makefile/Dockerfile are allow-listed by name)
+        if not self._has_supported_type(file_path):
             return True
-            
-        # Hidden files (except specific allowed ones)
-        if file_path.name.startswith('.') and file_path.name not in {'.gitignore', '.env'}:
+
+        # Hidden files (except explicitly allow-listed dotfiles such as
+        # .gitignore/.env/.dockerignore/.editorconfig)
+        if file_path.name.startswith('.') and file_path.name not in self.supported_filenames:
             return True
         
         # Filename pattern check using glob patterns
@@ -87,33 +109,54 @@ class FileFilter:
             # Ensure we're working with absolute paths
             if not path.is_absolute():
                 path = base_path / path
-                
-            # Get relative path from base
-            relative_path = path.relative_to(base_path)
-            
-            # Check each path component for excluded directories
-            for part in relative_path.parts[:-1]:  # Exclude filename
-                if self.should_exclude_directory(part):
+
+            # Resolve symlinks on both sides so a symlinked file pointing
+            # outside the project cannot bypass the containment check.
+            real_path = Path(os.path.realpath(str(path)))
+            real_base = Path(os.path.realpath(str(base_path)))
+            try:
+                if os.path.commonpath([str(real_path), str(real_base)]) != str(real_base):
                     return False
-                    
+            except ValueError:
+                return False
+            if real_path == real_base:
+                return False
+
+            # Get relative path from base (resolved, so matches the real layout)
+            relative_path = real_path.relative_to(real_base)
+
+            # Check each path component for excluded directories
+            prefix_parts = []
+            for part in relative_path.parts[:-1]:  # Exclude filename
+                prefix_parts.append(part)
+                if self.should_exclude_directory(part, '/'.join(prefix_parts)):
+                    return False
+
             # Check file itself
-            return not self.should_exclude_file(path)
-            
+            return not self.should_exclude_file(real_path)
+
         except (ValueError, OSError):
             # Path not relative to base_path or other path errors
             return False
     
+    def _has_supported_type(self, file_path: Path) -> bool:
+        """Return True when the file extension or exact name is supported."""
+        return (
+            file_path.suffix.lower() in self.supported_extensions
+            or file_path.name in self.supported_filenames
+        )
+
     def is_supported_file_type(self, file_path: Path) -> bool:
         """
         Check if file type is supported for indexing.
-        
+
         Args:
             file_path: Path to check
-            
+
         Returns:
             True if file type is supported, False otherwise
         """
-        return file_path.suffix.lower() in self.supported_extensions
+        return self._has_supported_type(file_path)
     
     def is_temporary_file(self, file_path: Path) -> bool:
         """

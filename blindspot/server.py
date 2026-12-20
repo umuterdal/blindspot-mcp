@@ -14,12 +14,15 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from mcp.server.fastmcp import Context, FastMCP
+from pydantic import Field
+from mcp.types import ToolAnnotations
 
 from .project_settings import ProjectSettings
 from .services.code_intelligence_service import CodeIntelligenceService
@@ -36,7 +39,14 @@ MAX_DETAIL_FILES = 20
 
 
 class FIFOConcurrencyLimiter:
-    """FIFO queue-based concurrency limiter."""
+    """FIFO queue-based concurrency limiter.
+
+    Waiters hold a ticket in an ordered deque. A waiter may proceed only
+    when it is at the head of the queue and a slot is free. A timed-out
+    waiter removes its own ticket, so it can never advance the head past
+    an earlier waiter (the previous `_serving_ticket` design let a later
+    ticket timing out first permanently strand earlier tickets).
+    """
 
     def __init__(self, max_concurrent: int, timeout: float = 60.0):
         self._max_concurrent = max_concurrent
@@ -45,28 +55,35 @@ class FIFOConcurrencyLimiter:
         self._condition = threading.Condition(self._lock)
         self._active_count = 0
         self._next_ticket = 0
-        self._serving_ticket = 0
+        self._waiting: deque[int] = deque()
 
     def acquire(self, timeout: float | None = None) -> int:
-        timeout = timeout or self._timeout
+        if timeout is None:
+            timeout = self._timeout
         with self._condition:
             my_ticket = self._next_ticket
             self._next_ticket += 1
+            self._waiting.append(my_ticket)
             start = time.monotonic()
-
-            while self._serving_ticket != my_ticket or self._active_count >= self._max_concurrent:
-                remaining = timeout - (time.monotonic() - start)
-                if remaining <= 0:
-                    if self._serving_ticket <= my_ticket:
-                        self._serving_ticket = my_ticket + 1
+            try:
+                while (
+                    self._waiting[0] != my_ticket
+                    or self._active_count >= self._max_concurrent
+                ):
+                    remaining = timeout - (time.monotonic() - start)
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Queue timeout after {timeout}s (ticket {my_ticket})"
+                        )
+                    self._condition.wait(timeout=min(remaining, 1.0))
+                self._waiting.popleft()
+                self._active_count += 1
+                self._condition.notify_all()
+                return my_ticket
+            finally:
+                if my_ticket in self._waiting:
+                    self._waiting.remove(my_ticket)
                     self._condition.notify_all()
-                    raise TimeoutError(f"Queue timeout after {timeout}s (ticket {my_ticket})")
-                self._condition.wait(timeout=min(remaining, 1.0))
-
-            self._active_count += 1
-            self._serving_ticket += 1
-            self._condition.notify_all()
-            return my_ticket
 
     def release(self) -> None:
         with self._condition:
@@ -120,13 +137,43 @@ def _setup_logging() -> logging.Logger:
     if not logger.handlers:
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
-        handler.setLevel(logging.ERROR)
+        # WARNING (not ERROR) so failed searches, queue timeouts and index
+        # warnings reach the MCP client's stderr log; DEBUG stays opt-in.
+        level = logging.DEBUG if os.environ.get("BLINDSPOT_DEBUG") else logging.INFO
+        handler.setLevel(level)
         logger.addHandler(handler)
-        logger.setLevel(logging.DEBUG)
+        logger.setLevel(level)
     return logging.getLogger(__name__)
 
 
 logger = _setup_logging()
+
+
+def _read_only(title: str) -> ToolAnnotations:
+    """Annotations for tools that only read source/index state.
+
+    Detail-file spillover may write `.blindspot/output/*.json` inside the
+    project, which is why tools that can compact are still marked
+    readOnlyHint=True (they never mutate source files).
+    """
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+
+
+def _index_write(title: str) -> ToolAnnotations:
+    """Annotations for tools that rebuild caches/indexes or switch project."""
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
 
 
 @dataclass
@@ -217,29 +264,68 @@ CORE_CONTEXT_TOOL_NAMES = frozenset(
 )
 
 
+IntentType = Literal["project", "file", "symbol", "before_edit", "impact"]
+ChangeType = Literal["modify", "rename", "delete", "signature_change", "contract_change"]
+
+
 def _detail_output_path(base_path: str, tool_name: str) -> str:
     output_dir = os.path.join(base_path, ".blindspot", "output")
     os.makedirs(output_dir, exist_ok=True)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    filename = f"{tool_name}_{timestamp}.json"
+    # Unique suffix so concurrent requests within the same second do not
+    # overwrite each other's detail file.
+    unique = f"{os.getpid()}_{time.monotonic_ns() % 10**9}"
+    filename = f"{tool_name}_{timestamp}_{unique}.json"
     full_path = os.path.join(output_dir, filename)
 
-    existing = sorted(
-        [
-            os.path.join(output_dir, name)
-            for name in os.listdir(output_dir)
-            if name.endswith(".json")
-        ],
-        key=os.path.getmtime,
-    )
-    if len(existing) >= MAX_DETAIL_FILES:
-        for old_file in existing[: len(existing) - MAX_DETAIL_FILES + 1]:
+    # Retention: never prune a detail file that was just written/returned
+    # within the last hour (an agent may still be about to read it); only
+    # evict older files beyond MAX_DETAIL_FILES, and age-out ancient ones.
+    try:
+        now = time.time()
+        existing = []
+        for name in os.listdir(output_dir):
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(output_dir, name)
             try:
-                os.remove(old_file)
+                mtime = os.path.getmtime(path)
             except OSError:
-                pass
+                continue
+            if now - mtime > 3600:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            existing.append((mtime, path))
+        existing.sort()
+        prunable = [
+            path for mtime, path in existing
+            if now - mtime > 60
+        ]
+        overflow = len(existing) - MAX_DETAIL_FILES + 1
+        if overflow > 0 and prunable:
+            for old_file in prunable[:overflow]:
+                try:
+                    os.remove(old_file)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
     return full_path
+
+
+def _bounded_preview_lines(lines: list[str], max_lines: int = 40, max_chars: int = 200) -> tuple[list[str], bool]:
+    clipped = False
+    preview = []
+    for line in lines[:max_lines]:
+        if len(line) > max_chars:
+            line = line[:max_chars] + " ..."
+            clipped = True
+        preview.append(line)
+    return preview, clipped or len(lines) > max_lines
 
 
 def _compact_response(tool_name: str, result: Any, ctx: Context | None = None) -> Any:
@@ -273,7 +359,10 @@ def _compact_response(tool_name: str, result: Any, ctx: Context | None = None) -
         compact = {
             "status": result.get("status", "success"),
             "detail_file": os.path.relpath(full_path, base_path),
-            "hint": "Full response moved to detail_file to keep the context window small.",
+            "hint": (
+                "Full response moved to detail_file to keep the context window small. "
+                "Call get_context(target='<detail_file>') to read it back."
+            ),
         }
         for key in (
             "intent",
@@ -291,34 +380,242 @@ def _compact_response(tool_name: str, result: Any, ctx: Context | None = None) -
             "blast_radius",
             "edit_plan",
             "message",
+            "direct_callers",
+            "indirect_dependents",
+            "missing_context",
+            "safe_edit_hints",
+            "suggested_next_steps",
+            "project_snapshot",
+            "index_freshness",
+            "relationship_context",
+            "impact_context",
         ):
             if key in result:
                 compact[key] = result[key]
+        if tool_name == "get_context" and isinstance(result.get("query_candidates"), list):
+            candidates = result["query_candidates"]
+            compact["query_candidates"] = candidates[:5]
+            compact["query_candidates_total"] = len(candidates)
+            if len(candidates) > 5:
+                compact["query_candidates_truncated"] = True
+        if "symbol_context" in result:
+            symbol_context = result["symbol_context"]
+            if isinstance(symbol_context, dict) and symbol_context:
+                compact["symbol_context"] = {
+                    key: symbol_context[key]
+                    for key in (
+                        "found",
+                        "symbol",
+                        "owner",
+                        "qualified_name",
+                        "canonical_name",
+                        "match_type",
+                        "type",
+                        "file",
+                        "file_path",
+                        "line",
+                        "end_line",
+                        "signature",
+                        "message",
+                        "callers",
+                        "lookup_candidates",
+                        "ambiguous",
+                        "ambiguous_matches",
+                        "ambiguity_hint",
+                        "line_corrected_from_live_parse",
+                        "indexed_line",
+                        "found_via_live_parse",
+                        "index_stale",
+                        "found_elsewhere",
+                        "symbol_lookup_unavailable",
+                        "parse_error",
+                        "language",
+                        "called_by",
+                        "same_file_callers",
+                        "same_file_callers_total",
+                    )
+                    if key in symbol_context
+                }
+                if isinstance(symbol_context.get("source_excerpt"), str):
+                    excerpt_lines = symbol_context["source_excerpt"].splitlines()
+                    preview, clipped = _bounded_preview_lines(excerpt_lines, 40)
+                    compact["symbol_context"]["source_excerpt_preview"] = preview
+                    if clipped:
+                        compact["symbol_context"]["source_excerpt_truncated"] = True
+                if symbol_context.get("source_excerpt_truncated"):
+                    compact["symbol_context"]["source_excerpt_truncated"] = True
+                    if symbol_context.get("truncation_note"):
+                        compact["symbol_context"]["truncation_note"] = symbol_context["truncation_note"]
+        if "file_context" in result:
+            file_context = result["file_context"]
+            if isinstance(file_context, dict) and file_context:
+                compact["file_context"] = {
+                    key: file_context[key]
+                    for key in ("file_path", "category", "language", "line_count")
+                    if key in file_context
+                }
+        # Bound the largest get_context collections so the inline summary is
+        # genuinely smaller than the payload moved to detail_file; counts and
+        # truncation markers keep the omitted size visible.
+        if isinstance(compact.get("symbol_context"), dict):
+            sc_callers = compact["symbol_context"].get("callers")
+            if isinstance(sc_callers, list) and len(sc_callers) > 5:
+                compact["symbol_context"]["callers"] = sc_callers[:5]
+                compact["symbol_context"]["callers_total"] = len(sc_callers)
+                compact["symbol_context"]["callers_truncated"] = True
+        for list_key, limit in (
+            ("direct_callers", 5),
+            ("indirect_dependents", 5),
+            ("related_files", 20),
+            ("related_file_reasons", 10),
+        ):
+            value = compact.get(list_key)
+            if isinstance(value, list) and len(value) > limit:
+                compact[list_key] = value[:limit]
+                compact[f"{list_key}_total"] = len(value)
+                compact[f"{list_key}_truncated"] = True
+        buckets = compact.get("relationship_buckets")
+        if isinstance(buckets, dict):
+            bounded = {}
+            for bucket_key, bucket_value in buckets.items():
+                if isinstance(bucket_value, list) and len(bucket_value) > 20:
+                    bounded[bucket_key] = bucket_value[:20]
+                    compact["relationship_buckets_truncated"] = True
+                else:
+                    bounded[bucket_key] = bucket_value
+            compact["relationship_buckets"] = bounded
+        plan = compact.get("edit_plan")
+        if isinstance(plan, dict) and isinstance(plan.get("touch_files"), list) and len(plan["touch_files"]) > 10:
+            plan = dict(plan)
+            plan["touch_files_total"] = len(plan["touch_files"])
+            plan["touch_files"] = plan["touch_files"][:10]
+            compact["edit_plan"] = plan
+        # Tool-specific actionable slices so the caller still sees the hit
+        # that matters even when the full payload lives in detail_file.
+        if tool_name == "search_code":
+            if "results" in result:
+                all_results = result["results"] if isinstance(result["results"], list) else []
+                compact["results"] = all_results[:5]
+                compact["results_shown"] = len(all_results[:5])
+                compact["results_total"] = len(all_results)
+                if len(all_results) > 5:
+                    compact["results_truncated"] = True
+            for key in ("total_matches", "has_more", "returned", "pagination"):
+                if key in result:
+                    compact[key] = result[key]
+        elif tool_name == "get_symbol_body":
+            for key in (
+                "symbol_name",
+                "canonical_name",
+                "match_type",
+                "type",
+                "file_path",
+                "line",
+                "end_line",
+                "signature",
+                "truncated",
+                "available_symbols",
+                "compact",
+                "ambiguous",
+                "ambiguous_matches",
+                "ambiguity_hint",
+                "line_corrected_from_live_parse",
+                "indexed_line",
+                "found_via_live_parse",
+                "index_stale",
+                "found_elsewhere",
+                "symbol_lookup_unavailable",
+                "parse_error",
+                "language",
+            ):
+                if key in result:
+                    compact[key] = result[key]
+            if isinstance(result.get("docstring"), str) and result["docstring"]:
+                if len(result["docstring"]) > 600:
+                    compact["docstring"] = result["docstring"][:600] + " ... (truncated; see detail_file)"
+                    compact["docstring_truncated"] = True
+                else:
+                    compact["docstring"] = result["docstring"]
+            if "cross_file_callers" in result:
+                compact["cross_file_callers"] = result["cross_file_callers"][:5]
+            compact.setdefault("code_lines_preview", [])
+            if isinstance(result.get("code"), str):
+                code_lines = result["code"].splitlines()
+                preview, clipped = _bounded_preview_lines(code_lines, 40)
+                compact["code_lines_preview"] = preview
+                if clipped:
+                    # The preview is clipped: never claim the symbol is
+                    # complete; the full code lives in detail_file.
+                    compact["truncated"] = True
+                    compact["code_preview_truncated"] = True
+        elif tool_name == "get_edit_region":
+            for key in (
+                "file_path",
+                "total_lines",
+                "region_start",
+                "region_end",
+                "target_start",
+                "target_end",
+                "available_symbols",
+                "canonical_name",
+                "clamped_end",
+                "warnings",
+                "line_corrected_from_live_parse",
+                "found_via_live_parse",
+                "index_stale",
+                "found_elsewhere",
+                "symbol_lookup_unavailable",
+                "language",
+            ):
+                if key in result:
+                    compact[key] = result[key]
+            if isinstance(result.get("content"), str):
+                content_lines = result["content"].splitlines()
+                preview, clipped = _bounded_preview_lines(content_lines, 40)
+                compact["content_lines_preview"] = preview
+                if clipped:
+                    compact["content_preview_truncated"] = True
+        # Truncate very long prose fields so the compact envelope is
+        # actually smaller than the full payload (the full text is always
+        # available in detail_file).
+        for prose_key in ("overview", "message", "hint"):
+            value = compact.get(prose_key)
+            if isinstance(value, str) and len(value) > 600:
+                compact[prose_key] = value[:600] + " ... (truncated; see detail_file)"
+        if isinstance(compact.get("project_snapshot"), dict):
+            snapshot = dict(compact["project_snapshot"])
+            snapshot.pop("import_graph", None)
+            compact["project_snapshot"] = snapshot
+        try:
+            if len(json.dumps(compact, default=str)) >= size_estimate:
+                return result
+        except Exception:
+            pass
         return compact
     except Exception:
         return result
 
 
-@mcp.tool()
+@mcp.tool(annotations=_index_write("Set project path"))
 @handle_mcp_tool_errors(return_type="str")
-def set_project_path(path: str, ctx: Context) -> str:
+def set_project_path(path: Annotated[str, Field(description="Absolute or relative path to the project root.")], ctx: Context) -> str:
     """Call this first. Sets the active repo and initializes the available index state."""
     return ProjectManagementService(ctx).initialize_project(path)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_read_only("Search code"))
 @handle_mcp_tool_errors(return_type="dict")
 @with_concurrency_limit
 def search_code(
-    pattern: str,
+    pattern: Annotated[str, Field(description="Text or regex to search for.")],
     ctx: Context,
-    case_sensitive: bool = True,
-    context_lines: int = 0,
-    file_pattern: str | None = None,
-    fuzzy: bool = False,
-    regex: bool | None = None,
-    start_index: int = 0,
-    max_results: int | None = 10,
+    case_sensitive: Annotated[bool, Field(description="Case-sensitive match.")] = True,
+    context_lines: Annotated[int, Field(description="Number of context lines around each match.")] = 0,
+    file_pattern: Annotated[str | None, Field(description="Glob to restrict searched files (e.g. '*.py').")] = None,
+    fuzzy: Annotated[bool, Field(description="Word-boundary/fuzzy matching.")] = False,
+    regex: Annotated[bool | None, Field(description="Treat pattern as regex (default: literal).")] = None,
+    start_index: Annotated[int, Field(description="Pagination offset into the match list.")] = 0,
+    max_results: Annotated[int | None, Field(description="Max matches returned (default 10, None = all).")] = 10,
 ) -> dict[str, Any]:
     """Fallback text search. Use this only when `get_context` and symbol tools are not enough."""
     return _compact_response(
@@ -337,56 +634,72 @@ def search_code(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_read_only("Find files"))
 @handle_mcp_tool_errors(return_type="list")
-def find_files(pattern: str, ctx: Context) -> list[str]:
+def find_files(
+    pattern: Annotated[str, Field(description="Glob pattern (e.g. '*.py', 'src/**/test_*.ts').")],
+    ctx: Context,
+    max_results: Annotated[int | None, Field(description="Max paths returned (default 200, None = all; must be a positive integer).")] = 200,
+) -> list[str]:
     """Locate likely files by glob pattern, then use `get_context` on the best candidate."""
-    return FileDiscoveryService(ctx).find_files(pattern)
+    return FileDiscoveryService(ctx).find_files(pattern, max_results=max_results)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_read_only("Get symbol body"))
 @handle_mcp_tool_errors(return_type="dict")
 @with_concurrency_limit
 def get_symbol_body(
-    file_path: str,
-    symbol_name: str,
+    file_path: Annotated[str, Field(description="Project-relative file path.")],
+    symbol_name: Annotated[str, Field(description="Symbol/method name.")],
     ctx: Context,
-    compact: bool = False,
+    compact: Annotated[bool, Field(description="Metadata only (omit source code).")] = False,
+    owner: Annotated[str | None, Field(description="Enclosing class/struct name to disambiguate.")] = None,
 ) -> dict[str, Any]:
-    """Return one symbol's metadata or bounded source. Use this when exact symbol code is needed."""
+    """Return one symbol's metadata or bounded source. Use this when exact symbol code is needed.
+
+    Pass ``owner`` (for example the enclosing class) when a file defines
+    identically named methods so the right symbol is selected.
+    """
     return _compact_response(
         "get_symbol_body",
-        CodeIntelligenceService(ctx).get_symbol_body(file_path, symbol_name, compact=compact),
+        CodeIntelligenceService(ctx).get_symbol_body(file_path, symbol_name, compact=compact, owner=owner),
         ctx,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_index_write("Refresh index"))
 @handle_mcp_tool_errors(return_type="str")
+@with_concurrency_limit
 def refresh_index(ctx: Context) -> str:
-    """Rebuild the shallow file index when file discovery looks stale."""
+    """Rebuild shallow + deep indexes when file discovery or symbols look stale."""
     return IndexManagementService(ctx).rebuild_index()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_index_write("Build deep index"))
 @handle_mcp_tool_errors(return_type="str")
+@with_concurrency_limit
 def build_deep_index(ctx: Context) -> str:
     """Build the deep symbol index required for rich relationship and impact analysis."""
     return IndexManagementService(ctx).rebuild_deep_index()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_read_only("Get edit region"))
 @handle_mcp_tool_errors(return_type="dict")
 @with_concurrency_limit
 def get_edit_region(
-    file_path: str,
+    file_path: Annotated[str, Field(description="Project-relative file path.")],
     ctx: Context,
-    symbol: str | None = None,
-    start_line: int | None = None,
-    end_line: int | None = None,
-    context_lines: int = 5,
+    symbol: Annotated[str | None, Field(description="Symbol/method name to locate.")] = None,
+    start_line: Annotated[int | None, Field(description="1-based start line (use with end_line instead of symbol).")] = None,
+    end_line: Annotated[int | None, Field(description="1-based end line.")] = None,
+    context_lines: Annotated[int, Field(description="Extra context lines before/after.")] = 5,
+    owner: Annotated[str | None, Field(description="Enclosing class name to disambiguate.")] = None,
 ) -> dict[str, Any]:
-    """Return a tight numbered excerpt around a symbol or line range for precise edits."""
+    """Return a tight numbered excerpt around a symbol or line range for precise edits.
+
+    When ``symbol`` is ambiguous because a file defines identically named
+    methods, pass ``owner`` (the enclosing class) to disambiguate.
+    """
     return _compact_response(
         "get_edit_region",
         FileEditService(ctx).get_edit_region(
@@ -395,12 +708,13 @@ def get_edit_region(
             start_line=start_line,
             end_line=end_line,
             context_lines=context_lines,
+            owner=owner,
         ),
         ctx,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_read_only("Get project snapshot"))
 @handle_mcp_tool_errors(return_type="dict")
 @with_concurrency_limit
 def get_project_snapshot(ctx: Context) -> dict[str, Any]:
@@ -412,19 +726,19 @@ def get_project_snapshot(ctx: Context) -> dict[str, Any]:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_read_only("Get context"))
 @handle_mcp_tool_errors(return_type="dict")
 @with_concurrency_limit
 def get_context(
     ctx: Context,
-    target: str = "",
-    intent: str = "before_edit",
-    symbol: str | None = None,
-    include_source: bool = True,
-    max_related: int = 10,
-    change_type: str = "modify",
-    owner: str | None = None,
-    query: str | None = None,
+    target: Annotated[str, Field(description="Project-relative file path (e.g. 'src/pricing.py'). Optional when 'query' is given.")] = "",
+    intent: Annotated[IntentType, Field(description="project | file | symbol | before_edit | impact")] = "before_edit",
+    symbol: Annotated[str | None, Field(description="Symbol/method name inside the target (e.g. 'rateFor').")] = None,
+    include_source: Annotated[bool, Field(description="Include a bounded source excerpt for the symbol.")] = True,
+    max_related: Annotated[int, Field(description="Max related files/callers returned (1-50; values above 50 are capped).")] = 10,
+    change_type: Annotated[ChangeType, Field(description="modify | rename | delete | signature_change | contract_change")] = "modify",
+    owner: Annotated[str | None, Field(description="Enclosing class/struct name to disambiguate same-named methods.")] = None,
+    query: Annotated[str | None, Field(description="Free-text description when target/symbol are unknown; resolved via BM25.")] = None,
 ) -> dict[str, Any]:
     """Primary tool. Returns normalized file, symbol, relationship, and impact context before editing.
 
@@ -463,7 +777,7 @@ def get_context(
 
 def _read_detail_file(ctx: Context, target: str) -> dict[str, Any] | None:
     """Return the parsed JSON payload when ``target`` is a detail file."""
-    if not target or not target.endswith(".json"):
+    if not isinstance(target, str) or not target.endswith(".json"):
         return None
     normalized = target.replace(os.sep, "/")
     if "/.blindspot/output/" not in f"/{normalized}":
@@ -477,6 +791,21 @@ def _read_detail_file(ctx: Context, target: str) -> dict[str, Any] | None:
 
     candidate = target if os.path.isabs(target) else os.path.join(base_path or ".", target)
     if not os.path.isfile(candidate):
+        return None
+
+    # Containment: the candidate must resolve inside
+    # <base_path>/.blindspot/output/, so `../x/.blindspot/output/secret.json`
+    # or symlinks cannot read arbitrary files.
+    if not base_path:
+        return None
+    output_root = os.path.realpath(os.path.join(base_path, ".blindspot", "output"))
+    resolved = os.path.realpath(candidate)
+    try:
+        if os.path.commonpath([output_root, resolved]) != output_root:
+            return None
+    except ValueError:
+        return None
+    if os.path.dirname(resolved) != output_root:
         return None
 
     try:
@@ -517,7 +846,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mount-path",
         dest="mount_path",
         default=None,
-        help="Mount path when using SSE transport.",
+        help="Mount path when using SSE transport (ignored for streamable-http).",
     )
     parser.add_argument(
         "--indexer-path",
@@ -535,12 +864,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--port",
         type=int,
         default=8000,
-        help="Port for SSE transport (default: 8000).",
+        help="Port for SSE / streamable-http transport (default: 8000).",
+    )
+    parser.add_argument(
+        "--host",
+        dest="host",
+        default=None,
+        help="Bind host for SSE / streamable-http transport (default: 127.0.0.1).",
     )
     return parser.parse_args(argv)
 
 
 def _apply_tool_prefix(prefix: str) -> None:
+    """Rename registered tools to ``<prefix><name>``.
+
+    Also rewrites the server instructions so the tool names referenced in
+    prose match the renamed tools the client actually sees.
+    """
+    import re as _re
+
     tool_registry = None
     if hasattr(mcp, "_tool_manager") and hasattr(mcp._tool_manager, "_tools"):
         tool_registry = mcp._tool_manager._tools
@@ -561,6 +903,19 @@ def _apply_tool_prefix(prefix: str) -> None:
         mcp._tool_manager._tools = new_registry
     elif hasattr(mcp, "_tools"):
         mcp._tools = new_registry
+
+    # Rewrite instruction text so `get_context(...)` becomes `<prefix>get_context(...)`.
+    try:
+        server_core = getattr(mcp, "_mcp_server", None)
+        if server_core is not None and isinstance(server_core.instructions, str):
+            names = "|".join(_re.escape(n) for n in CORE_CONTEXT_TOOL_NAMES if n)
+            server_core.instructions = _re.sub(
+                rf"(?<![A-Za-z0-9_])(`?)({names})(`?)",
+                lambda m: f"{m.group(1)}{prefix}{m.group(2)}{m.group(3)}",
+                server_core.instructions,
+            )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Could not rewrite instructions for tool prefix: %s", exc)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -589,6 +944,8 @@ def main(argv: list[str] | None = None) -> None:
         from .middleware import ProjectContextMiddleware
 
         mcp.settings.port = args.port
+        if getattr(args, "host", None):
+            mcp.settings.host = args.host
         starlette_app = mcp.sse_app(args.mount_path) if args.transport == "sse" else mcp.streamable_http_app()
         starlette_app.add_middleware(ProjectContextMiddleware)
 

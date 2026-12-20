@@ -15,16 +15,19 @@ import os
 import tempfile
 import threading
 from typing import List, Optional
-import re
 
 from .json_index_builder import JSONIndexBuilder
 from ..constants import SETTINGS_DIR, INDEX_FILE_SHALLOW
 
 logger = logging.getLogger(__name__)
 
+_STALE_CHECK_TTL = 2.0
+
 
 class ShallowIndexManager:
     """Manage shallow (file-list) index lifecycle and storage."""
+
+    _STALE_CHECK_TTL = _STALE_CHECK_TTL
 
     def __init__(self) -> None:
         self.project_path: Optional[str] = None
@@ -57,10 +60,14 @@ class ShallowIndexManager:
 
                 self.project_path = project_path
                 self.index_builder = JSONIndexBuilder(project_path, additional_excludes)
+                # Switching projects must not keep the previous file list.
+                self._file_list = None
+                self._last_stale_check = None
+                self._handled_newest_mtime = None
 
-                project_hash = hashlib.md5(project_path.encode()).hexdigest()[:12]
-                self.temp_dir = os.path.join(tempfile.gettempdir(), SETTINGS_DIR, project_hash)
-                os.makedirs(self.temp_dir, exist_ok=True)
+                from .paths import per_project_index_dir
+
+                self.temp_dir = per_project_index_dir(project_path)
                 self.index_path = os.path.join(self.temp_dir, INDEX_FILE_SHALLOW)
                 if additional_excludes:
                     logger.info("Shallow index additional excludes: %s", additional_excludes)
@@ -114,74 +121,120 @@ class ShallowIndexManager:
         with self._lock:
             return list(self._file_list or [])
 
+    def _project_newest_mtime(self) -> Optional[float]:
+        """Return the newest mtime of tracked source files, or None.
+
+        Cheap enough for small/medium repos and used only to decide whether
+        the persisted shallow list predates newly added source files. Errors
+        (permissions, races) degrade to None so callers never fail.
+        """
+        if not self.project_path or not os.path.isdir(self.project_path):
+            return None
+        newest: Optional[float] = None
+        try:
+            from pathlib import Path
+            base = Path(self.project_path)
+            file_filter = getattr(self.index_builder, "file_filter", None)
+            for dirpath, dirnames, filenames in os.walk(self.project_path):
+                # Use the builder's own filter so excluded directories and
+                # files (e.g. generated/) do not trigger rebuilds.
+                if file_filter is not None:
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if not file_filter.should_exclude_directory(
+                            d,
+                            os.path.relpath(os.path.join(dirpath, d), self.project_path),
+                        )
+                    ]
+                else:
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if d not in (".git", ".svn", ".hg", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target", ".blindspot")
+                    ]
+                for name in filenames:
+                    full = os.path.join(dirpath, name)
+                    if file_filter is not None:
+                        try:
+                            if not file_filter.should_process_path(Path(full), base):
+                                continue
+                        except Exception:
+                            pass
+                    try:
+                        mtime = os.path.getmtime(full)
+                    except OSError:
+                        continue
+                    if newest is None or mtime > newest:
+                        newest = mtime
+        except OSError:
+            return None
+        return newest
+
+    def refresh_if_stale(self) -> bool:
+        """Rebuild the shallow file list if newer source files appeared.
+
+        Editing an existing file does not change the list, but creating a
+        new file should surface in ``find_files`` without a manual
+        ``refresh_index``. Returns True when a rebuild happened.
+        """
+        with self._lock:
+            if not self.index_builder or not self.project_path:
+                return False
+            # The walk below is cheap for normal repos but should not run on
+            # every find_files call; a short TTL keeps it amortized.
+            import time as _time
+
+            now = _time.monotonic()
+            last_check = getattr(self, "_last_stale_check", None)
+            if last_check is not None and now - last_check < self._STALE_CHECK_TTL:
+                return False
+            self._last_stale_check = now
+            try:
+                index_mtime = os.path.getmtime(self.index_path) if self.index_path and os.path.exists(self.index_path) else None
+            except OSError:
+                index_mtime = None
+            newest = self._project_newest_mtime()
+            if index_mtime is None:
+                return self.build_index()
+            # Filesystem mtimes can be slightly in the future (clock skew or
+            # coarse filesystems). Remember the newest mtime we have already
+            # handled so a rebuild does not loop until the clock catches up.
+            handled_newest = getattr(self, "_handled_newest_mtime", None)
+            baseline = index_mtime
+            if handled_newest is not None and handled_newest > baseline:
+                baseline = handled_newest
+            if newest is not None and newest > baseline:
+                rebuilt = self.build_index()
+                self._handled_newest_mtime = self._project_newest_mtime()
+                return rebuilt
+            # Deletions do not move the newest mtime forward; explicitly drop
+            # listed files that no longer exist on disk so find_files never
+            # returns a removed path.
+            if self._file_list and self._has_missing_listed_file():
+                rebuilt = self.build_index()
+                self._handled_newest_mtime = self._project_newest_mtime()
+                return rebuilt
+            return False
+
+    def _has_missing_listed_file(self) -> bool:
+        project_path = self.project_path
+        if not project_path:
+            return False
+        for rel_path in self._file_list or []:
+            try:
+                if not os.path.exists(os.path.join(project_path, rel_path)):
+                    return True
+            except OSError:
+                return True
+        return False
+
     def find_files(self, pattern: str = "*") -> List[str]:
+        from .glob_utils import match_paths
+
         with self._lock:
             if not isinstance(pattern, str):
                 return []
-            norm = (pattern.strip() or "*").replace('\\\\','/').replace('\\','/')
             files = self._file_list or []
-
-            # Fast path: wildcard all
-            if norm == "*":
-                return list(files)
-
-            # 1) Exact, case-sensitive
-            exact_regex = self._compile_glob_regex(norm)
-            exact_hits = [f for f in files if exact_regex.match(f) is not None]
-
-            # If pattern contains '/' it's path-specific — return exact only
-            if '/' in norm:
-                return exact_hits
-
-            # 2) Always try recursive **/ (even if exact found some)
-            # For patterns like *.php, exact only finds root files but we want all
-            recursive_pattern = f"**/{norm}"
-            rec_regex = self._compile_glob_regex(recursive_pattern)
-            rec_hits = [f for f in files if rec_regex.match(f) is not None]
-
-            combined = self._dedupe_preserve_order(exact_hits + rec_hits)
-            if combined:
-                return combined
-
-            # 3) Case-insensitive (root only)
-            ci_regex = self._compile_glob_regex(norm, ignore_case=True)
-            ci_hits = [f for f in files if ci_regex.match(f) is not None]
-            if ci_hits:
-                return self._dedupe_preserve_order(exact_hits + rec_hits + ci_hits)
-
-            # 4) Case-insensitive recursive
-            rec_ci_regex = self._compile_glob_regex(recursive_pattern, ignore_case=True)
-            rec_ci_hits = [f for f in files if rec_ci_regex.match(f) is not None]
-            if rec_ci_hits:
-                return self._dedupe_preserve_order(
-                    exact_hits + rec_hits + ci_hits + rec_ci_hits
-                )
-
-            return []
-
-    @staticmethod
-    def _compile_glob_regex(pattern: str, ignore_case: bool = False) -> re.Pattern:
-        i = 0
-        out = []
-        special = ".^$+{}[]|()"
-        while i < len(pattern):
-            c = pattern[i]
-            if c == '*':
-                if i + 1 < len(pattern) and pattern[i + 1] == '*':
-                    out.append('.*')
-                    i += 2
-                    continue
-                else:
-                    out.append('[^/]*')
-            elif c == '?':
-                out.append('[^/]')
-            elif c in special:
-                out.append('\\' + c)
-            else:
-                out.append(c)
-            i += 1
-        flags = re.IGNORECASE if ignore_case else 0
-        return re.compile('^' + ''.join(out) + '$', flags=flags)
+            return match_paths(files, pattern)
 
     @staticmethod
     def _dedupe_preserve_order(items: List[str]) -> List[str]:
@@ -200,6 +253,8 @@ class ShallowIndexManager:
             self.temp_dir = None
             self.index_path = None
             self._file_list = None
+            self._last_stale_check = None
+            self._handled_newest_mtime = None
 
 
 # Note: get_shallow_index_manager() is now provided by project_manager_cache

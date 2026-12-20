@@ -43,9 +43,35 @@ MIN_TOKEN_LEN = 2
 MAX_TOKEN_LEN = 48
 TOP_TERMS_PER_DOC = 64
 
-# Split on non-alphanumerics, then split camelCase and snake_case
-_TOKEN_SPLIT = re.compile(r"[^A-Za-z0-9]+")
-_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+# Split on non-alphanumerics, then split camelCase and snake_case.
+# Unicode-aware: `ödemeAl` or `Günlükçü` must keep their letters instead of
+# being stripped to `deme`/`nl` (which broke queries on non-ASCII repos).
+_TOKEN_SPLIT = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def _split_camel(raw: str) -> List[str]:
+    """Split a unicode identifier on camelCase boundaries.
+
+    Uses ``str`` case predicates so non-ASCII letters (``ş``, ``ö``,
+    ``ç``...) participate: ``SiparişController`` -> ``Sipariş``,
+    ``Controller``; ``HTTPServer`` -> ``HTTP``, ``Server``.
+    """
+    if not raw:
+        return []
+    pieces: List[str] = []
+    start = 0
+    length = len(raw)
+    for i in range(1, length):
+        prev = raw[i - 1]
+        cur = raw[i]
+        if not cur.isupper():
+            continue
+        nxt = raw[i + 1] if i + 1 < length else ""
+        if prev.islower() or prev.isdigit() or (prev.isupper() and nxt.islower()):
+            pieces.append(raw[start:i])
+            start = i
+    pieces.append(raw[start:])
+    return pieces
 
 # Conservative stop-list; code-specific noise words.
 _STOPWORDS = frozenset({
@@ -62,14 +88,22 @@ def tokenize(text: str) -> List[str]:
     if not text:
         return []
     tokens: List[str] = []
+    unfiltered: List[str] = []
     for raw in _TOKEN_SPLIT.split(text):
         if not raw:
             continue
         # Split camelCase
-        for piece in _CAMEL_BOUNDARY.split(raw):
+        for piece in _split_camel(raw):
             piece = piece.lower()
-            if MIN_TOKEN_LEN <= len(piece) <= MAX_TOKEN_LEN and piece not in _STOPWORDS:
-                tokens.append(piece)
+            if MIN_TOKEN_LEN <= len(piece) <= MAX_TOKEN_LEN:
+                unfiltered.append(piece)
+                if piece not in _STOPWORDS:
+                    tokens.append(piece)
+    # A query that consists solely of stopword-like API names (``get``,
+    # ``set``, ``init``) must still be searchable: fall back to the raw
+    # tokens when stopword filtering removes everything.
+    if not tokens and unfiltered:
+        return unfiltered
     return tokens
 
 
@@ -87,7 +121,8 @@ def _compose_doc_tokens(short_name: str, signature: str, docstring: str, path: s
     * method-name (after last ``.``) — **2x**: canonical API identity.
     * owner (class name before ``.``) — 1x: contextual.
     * signature + docstring — 1x: secondary evidence.
-    * file path — **0.5x**: weak signal; dampened via token-index stride.
+    * file path — **0.5x**: weak signal; every token indexed once, plus
+      equal length padding so BM25 length normalization dampens it.
 
     FP guard: still indexes every field so classic code queries keep
     matching. FN guard: owner tokens stay present so ``UserService``
@@ -110,12 +145,16 @@ def _compose_doc_tokens(short_name: str, signature: str, docstring: str, path: s
     if docstring:
         tokens.extend(tokenize(docstring))
 
-    # Path gets half weight via stride sampling: keeps the tokens in the
-    # vocabulary (so file-name queries still resolve) but halves their
-    # per-doc term frequency to curb path-dominated false positives.
+    # Path gets half weight: index EVERY path token (so any segment such
+    # as ``user`` in ``app/user_service.py`` is reachable) but add the
+    # path token count again as length padding. BM25 length normalization
+    # then dampens path matches without striding alternating segments out
+    # of the vocabulary. The padded length is returned via the sentinel
+    # wrapper below so callers can count it in doc_length.
     path_tokens = tokenize(path) if path else []
     if path_tokens:
-        tokens.extend(path_tokens[::2])
+        tokens.extend(path_tokens)
+        tokens.extend([""] * len(path_tokens))
 
     return tokens
 
@@ -159,7 +198,7 @@ def build_search_index(conn) -> None:
             continue
         doc_length = len(tokens)
         total_len += doc_length
-        tf = Counter(tokens)
+        tf = Counter(t for t in tokens if t)
         # Cap extreme documents to keep the postings bounded
         if len(tf) > TOP_TERMS_PER_DOC:
             most_common = dict(tf.most_common(TOP_TERMS_PER_DOC))
@@ -216,6 +255,53 @@ def query_bm25(conn, query: str, limit: int = 20) -> List[Tuple[str, float]]:
         f"WHERE term IN ({term_placeholders})",
         term_params,
     ))
+    # term_map: each query term maps to the indexed terms worth scoring
+    # for it (itself, plus prefix expansions when the exact lookup failed).
+    term_map: Dict[str, List[str]] = {term: [term] for term in set(terms)}
+    if not postings:
+        # Recall fallback: an out-of-vocabulary query term (plural/past
+        # tense/variant spelling such as "orders" for "order") returns
+        # nothing on an exact term lookup. Expand each term to indexed
+        # terms that share a prefix, keeping exact-token results untouched
+        # whenever exact matches exist. Ambiguous or very short prefixes
+        # are skipped so generic 2-letter roots do not flood.
+        expanded: List[str] = []
+        seen_terms: set = set()
+        for term in set(terms):
+            if len(term) < 3:
+                continue
+            # Two recall shapes: plural/inflected query over a shorter
+            # indexed term ("orders" -> "order") and a longer indexed
+            # term starting with the query ("userserv" -> "userservice").
+            matches: List[str] = []
+            prefix_rows = list(conn.execute(
+                "SELECT DISTINCT term FROM search_postings "
+                "WHERE term LIKE ? ORDER BY length(term), term LIMIT 31",
+                (term + "%",),
+            ))
+            if len(prefix_rows) <= 30:
+                matches.extend(row["term"] for row in prefix_rows)
+            short_rows = list(conn.execute(
+                "SELECT DISTINCT term FROM search_postings "
+                "WHERE ? LIKE term || '%' AND length(term) >= 3 "
+                "ORDER BY length(term) DESC, term LIMIT 31",
+                (term,),
+            ))
+            if 0 < len(short_rows) <= 30:
+                matches.extend(row["term"] for row in short_rows)
+            if matches:
+                term_map[term] = matches
+                for matched in matches:
+                    if matched not in seen_terms:
+                        seen_terms.add(matched)
+                        expanded.append(matched)
+        if expanded:
+            placeholders = ",".join(["?"] * len(expanded))
+            postings = list(conn.execute(
+                f"SELECT term, symbol_id, tf FROM search_postings "
+                f"WHERE term IN ({placeholders})",
+                expanded,
+            ))
     if not postings:
         return []
 
@@ -237,15 +323,21 @@ def query_bm25(conn, query: str, limit: int = 20) -> List[Tuple[str, float]]:
         postings_by_term[p["term"]].append((p["symbol_id"], p["tf"]))
 
     scores: Dict[str, float] = defaultdict(float)
-    for term in set(terms):
-        df = term_df.get(term, 0)
-        if df == 0:
+    for term, variants in term_map.items():
+        # Score each query term once: if the exact term exists in the
+        # index use only it; otherwise average across its expansions so a
+        # many-variant prefix does not inflate the score.
+        matched_variants = [v for v in variants if term_df.get(v, 0) > 0]
+        if not matched_variants:
             continue
-        idf = math.log(1 + (doc_count - df + 0.5) / (df + 0.5))
-        for symbol_id, tf in postings_by_term[term]:
-            dl = doc_lengths.get(symbol_id, int(avgdl))
-            denom = tf + BM25_K1 * (1 - BM25_B + BM25_B * dl / avgdl)
-            scores[symbol_id] += idf * tf * (BM25_K1 + 1) / denom
+        weight = 1.0 / len(matched_variants)
+        for variant in matched_variants:
+            df = term_df.get(variant, 0)
+            idf = math.log(1 + (doc_count - df + 0.5) / (df + 0.5))
+            for symbol_id, tf in postings_by_term[variant]:
+                dl = doc_lengths.get(symbol_id, int(avgdl))
+                denom = tf + BM25_K1 * (1 - BM25_B + BM25_B * dl / avgdl)
+                scores[symbol_id] += weight * idf * tf * (BM25_K1 + 1) / denom
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     return ranked[:limit]

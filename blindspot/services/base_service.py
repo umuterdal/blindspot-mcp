@@ -6,6 +6,7 @@ ensuring consistent behavior and shared functionality across the service layer.
 """
 
 from abc import ABC
+import os
 from typing import Any, Dict, Optional
 from mcp.server.fastmcp import Context
 
@@ -102,10 +103,52 @@ class BaseService(ABC):
         """
         Convenient access to the project settings.
 
+        When a request-scoped project path (Mcp-Project-Path header) differs
+        from the session's settings, build settings for the request project
+        so config values (search tool, excludes) match the files in use.
+        Results are cached per (base_path, config mtime) pole.
+
         Returns:
             The ProjectSettings instance
         """
-        return self.helper.settings
+        settings = self.helper.settings
+        base = self.base_path
+        try:
+            settings_base = getattr(settings, "base_path", None) if settings else None
+        except Exception:
+            settings_base = None
+        if not base:
+            return settings
+        if settings is not None and settings_base == base:
+            return settings
+        if settings is None:
+            # No session settings available (e.g. harness): only synthesize
+            # settings when a request-scoped project path selected a project.
+            try:
+                from ..request_context import get_request_project_path
+
+                if not get_request_project_path():
+                    return None
+            except Exception:
+                return None
+        cached = getattr(self, "_request_settings_cache", None)
+        if cached and cached[0] == base:
+            try:
+                cfg_path = cached[1].get_config_path()
+                mtime = os.path.getmtime(cfg_path)
+            except OSError:
+                mtime = None
+            if cached[2] == mtime:
+                return cached[1]
+        from ..project_settings import ProjectSettings
+
+        built = ProjectSettings(base)
+        try:
+            mtime = os.path.getmtime(built.get_config_path())
+        except OSError:
+            mtime = None
+        self._request_settings_cache = (base, built, mtime)
+        return built
 
     @property
     def file_count(self) -> int:

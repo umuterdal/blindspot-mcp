@@ -38,9 +38,9 @@ Paid context engines already proved this model is useful. Blindspot is the local
 
 Blindspot keeps one public API and improves the engine underneath it.
 
-- Strong support: Python, PHP, JavaScript, TypeScript, Go
-- Solid project-structure and syntax-aware support: Dart / Flutter, React Native, Node.js
-- Additional generic support: Java, Kotlin, C#, Ruby, Rust, mixed repos
+- Strong support: Python (including `.pyi`), PHP, JavaScript, TypeScript, Go
+- Solid project-structure and syntax-aware support: C / C++, Objective-C, Dart / Flutter, React Native, Node.js, Blade templates
+- Additional generic support: Java, Kotlin, C#, Ruby, Rust, Zig, Swift/Lua/Scala/Haskell helpers (regex fallback), mixed repos
 
 The contract does not change per language. `get_context(...)` stays the same; only the quality of the internal enrichment improves.
 
@@ -55,8 +55,22 @@ Blindspot now exposes only the core context-engine surface:
 - `get_edit_region`: small numbered excerpt around a symbol or line range
 - `search_code`: fallback text search when structured context is not enough
 - `find_files`: locate candidate files before drilling into one with `get_context`
-- `refresh_index`: rebuild the shallow file index if discovery gets stale
+- `refresh_index`: rebuild both the shallow file index and the deep symbol index if discovery or symbols get stale
 - `build_deep_index`: rebuild the deep symbol index for richer relationship analysis
+
+Tools are annotated for clients: read-only tools (`search_code`, `find_files`, `get_context`, `get_symbol_body`, `get_edit_region`, `get_project_snapshot`) are marked `readOnlyHint`, while `set_project_path`, `refresh_index`, and `build_deep_index` are marked as index/lifecycle writes.
+
+## Server Options
+
+```bash
+blindspot-mcp --project-path /path/to/repo    # initial project
+blindspot-mcp --host 127.0.0.1                # SSE/HTTP bind host
+blindspot-mcp --indexer-path /custom/index    # store indexes outside /tmp
+```
+
+- Large tool responses are compacted; the full payload is written under `<project>/.blindspot/output/` and the response points to it.
+- Stale indexes are detected via file mtimes (including `focus_files`) and reported through `confidence`, `confidence_details`, and `missing_context` (e.g. `stale_index`, `deep_index`, `ambiguous_symbol:<name>`).
+- Multi-project clients can send a `Mcp-Project-Path` header to scope a request to a different project without rebinding the server.
 
 ## Main Workflow
 
@@ -196,7 +210,7 @@ Blindspot should become:
 
 - a stable context layer any AI agent can use
 - easy to plug into different editors and agent runtimes
-- reliable across Python, PHP, TypeScript, JavaScript, Go, Java, Ruby, Rust, C#, and mixed repos
+- reliable across Python, PHP, TypeScript, JavaScript, Go, Java, Ruby, Rust, C#, C / C++, Objective-C, Dart, Zig, and mixed repos
 - reliable across Dart / Flutter, React Native, Node.js, and mixed monorepos
 - useful even in plain projects with no heavy framework detection
 
@@ -209,10 +223,10 @@ The standard for success is simple:
 
 ## Development
 
-Run the core test suite:
+Run the full unit test suite:
 
 ```bash
-python3 -m unittest tests.test_context_engine_service -v
+.venv/bin/python -m unittest discover -s tests
 ```
 
 Run the lightweight context evaluation harness:
